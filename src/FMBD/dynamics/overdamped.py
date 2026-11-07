@@ -24,10 +24,11 @@ def _cap_vector(value: torch.Tensor, maximum: float | None) -> torch.Tensor:
 class IntegratorOptions:
     """Controls for the rigid and reduced-coordinate Brownian update.
 
-    ``midpoint_brownian`` reevaluates all forces after an independently
-    Brownian-displaced half step. It is the default because it evaluates the
-    configuration-dependent drift at the stochastic midpoint. The former
-    first-order update remains available as ``euler_brownian``.
+    ``midpoint_brownian`` reevaluates forces after a Brownian-displaced half
+    step. Both schemes explicitly include the rigid translation thermal drift
+    associated with the fixed body-frame noise tensor and arbitrary origin;
+    midpoint force evaluation alone does not generate that drift. The former
+    first-order force update remains available as ``euler_brownian``.
     """
 
     max_translation_step: float | None = None
@@ -101,6 +102,13 @@ class OverdampedFMBDIntegrator:
         )
         return model.mu_rigid @ (model.S_rigid @ xi * sqrt_dt)
 
+    @staticmethod
+    def _rigid_thermal_increment(body: Any, dt: float | torch.Tensor) -> torch.Tensor:
+        """Translation correction for the initial-orientation rigid update."""
+        if not body.dynamics.pose_brownian:
+            return body.state.c.new_zeros(3)
+        return dt * body.model.rigid_thermal_drift
+
     def _sample_modal_noise(self, body: Any, sqrt_dt: torch.Tensor) -> torch.Tensor:
         state, model = body.state, body.model
         if not body.dynamics.modal_brownian:
@@ -164,7 +172,8 @@ class OverdampedFMBDIntegrator:
         deta_body: torch.Tensor,
         dq: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        dc_body = _cap_vector(deta_body[:3], self.options.max_translation_step)
+        dc_body = deta_body[:3] + self._rigid_thermal_increment(body, self.dt)
+        dc_body = _cap_vector(dc_body, self.options.max_translation_step)
         dtheta_body = _cap_vector(deta_body[3:], self.options.max_rotation_step)
         dq = _cap_vector(dq, self.options.max_modal_step)
         dc_global = R0 @ dc_body
@@ -220,7 +229,9 @@ class OverdampedFMBDIntegrator:
         Independent half-step noises create the midpoint state. Forces are
         evaluated there, then used for a full update from the saved initial
         state. The two noise increments are summed for the final Brownian
-        displacement, so the full-step covariance is unchanged.
+        displacement, so the full-step covariance is unchanged. The rigid
+        thermal translation drift is included explicitly in the predictor
+        and in the full update from the saved initial state.
         """
         saved: dict[str, dict[str, torch.Tensor | None]] = {}
         increments: dict[str, dict[str, torch.Tensor | None]] = {}
@@ -266,7 +277,9 @@ class OverdampedFMBDIntegrator:
                 else:
                     ou_b = state.q.new_zeros(model.n_respod_mode)
 
-            state.c = c0 + R0 @ half_deta[:3]
+            state.c = c0 + R0 @ (
+                half_deta[:3] + self._rigid_thermal_increment(body, half_dt)
+            )
             state.R = R0 @ exp_so3(half_deta[3:])
             state.q = q0 + half_dq
             increments[name] = {

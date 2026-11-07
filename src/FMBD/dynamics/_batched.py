@@ -1,4 +1,8 @@
-"""Grouped rigid/modal updates preserving scalar-path noise draw ordering."""
+"""Grouped updates preserving scalar-path noise ordering and thermal drift.
+
+The midpoint scheme reevaluates forces at a predictor state; it does not
+implicitly supply the drift associated with orientation-dependent noise.
+"""
 import math
 import torch
 from FMBD.core.batching import grouped_bodies
@@ -82,6 +86,8 @@ def step_batched(integrator, system, forces, context, force_evaluator, diagnosti
         if full and midpoint:
             deta=deta+_noise(integrator,group,samples,'pose1',sqrt_dt,rigid=True)
         dc,dtheta=deta[:,:3],deta[:,3:]
+        thermal_mask=dc.new_tensor([body.dynamics.pose_brownian for body in group.bodies])[:,None]
+        dc=dc+group.model_vectors('rigid_thermal_drift')*thermal_mask*(integrator.dt if full else half)
         if full:
             dc=_cap(dc,options.max_translation_step)
             dtheta=_cap(dtheta,options.max_rotation_step)
@@ -112,7 +118,8 @@ def step_batched(integrator, system, forces, context, force_evaluator, diagnosti
             group.assign(a=a)
         return dq,da
     if midpoint:
-        # Both drifts use the accepted rigid pose, as in the scalar version.
+        # The predictor reevaluates forces; pose_update explicitly supplies
+        # thermal drift in both stages, each starting from the saved state.
         for group in modal_groups:
             modal_update(group,forces,False)
         for group in rigid_groups:

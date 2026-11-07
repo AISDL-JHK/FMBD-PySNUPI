@@ -62,6 +62,7 @@ class BodyModel:
     respod_ou_rho: torch.Tensor | None = None
     respod_ou_sigma: torch.Tensor | None = None
     closure_dt_ps: float | None = None
+    _rigid_thermal_drift_cache: Any = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def n_node(self) -> int:
@@ -74,6 +75,44 @@ class BodyModel:
     @property
     def n_respod_mode(self) -> int:
         return 0 if self.respod_psi is None else int(self.respod_psi.shape[1])
+
+    @property
+    def rigid_thermal_drift(self) -> torch.Tensor:
+        """Body-frame Itô translation drift at the model's rigid origin, nm/ps.
+
+        For ``B = mu_rigid @ S_rigid`` and ``D = B @ B.T / 2``, the
+        translation-rotation block C gives
+        ``w = (C[2,1]-C[1,2], C[0,2]-C[2,0], C[1,0]-C[0,1])``.
+        The space-frame drift is ``R @ w``. It vanishes at the center of
+        mobility for a freely diffusing body, without requiring C itself
+        to vanish. This corrects the initial-orientation translation map;
+        it must not also be added to a retraction that generates it already.
+
+        The small tensor stays on the model's device and is cached until
+        either source tensor is replaced or modified in place.
+        """
+        try:
+            signature = (
+                id(self.mu_rigid), self.mu_rigid._version,
+                id(self.S_rigid), self.S_rigid._version,
+            )
+        except RuntimeError:
+            # Inference tensors have no mutation counter. Recompute rather
+            # than cache a value that could silently become stale.
+            signature = None
+        cached = self._rigid_thermal_drift_cache
+        if signature is None or cached is None or cached[0] != signature:
+            noise = self.mu_rigid @ self.S_rigid
+            cross_diffusion = 0.5 * (noise[:3] @ noise[3:].T)
+            drift = torch.stack((
+                cross_diffusion[2, 1] - cross_diffusion[1, 2],
+                cross_diffusion[0, 2] - cross_diffusion[2, 0],
+                cross_diffusion[1, 0] - cross_diffusion[0, 1],
+            ))
+            cached = (signature, drift)
+            if signature is not None:
+                object.__setattr__(self, "_rigid_thermal_drift_cache", cached)
+        return cached[1]
 
     def to_dict(self) -> dict[str, Any]:
         """Return a portable, versioned dictionary—not a pickled class instance."""

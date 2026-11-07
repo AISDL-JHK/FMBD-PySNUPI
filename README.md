@@ -19,6 +19,10 @@ body-data schema, geometry and force abstractions, stateful interactions,
 Brownian integration, live logging, and PDB/DCD observers. The default
 integrator is stochastic midpoint Brownian; the former Euler Brownian update
 remains selectable through `IntegratorOptions(scheme="euler_brownian")`.
+Both schemes include the rigid translation thermal drift required for an
+arbitrary body origin when translation and rotation are correlated. It is
+computed from the supplied noise tensor and enabled with `pose_brownian`.
+The same correction is used on CPU/CUDA and in scalar/batched updates.
 
 From the repository root, install with `python -m pip install -e .`.
 PDB/DCD writing uses NumPy and does not require MDAnalysis. The optional
@@ -104,3 +108,11 @@ PySNUPI's `snupy.mor_fmbd_input` pickle is loaded directly by
 
 See [the Korean quick-start guide](docs/quickstart_ko.md) and
 [the two-body baseline template](examples/baseline_two_body.py).
+
+### Technical theory
+
+The [technical documentation](docs/theory/README.md) covers the mathematical
+model, mode reduction, nodal force projection, hydrodynamic mobility, Brownian
+integration, origin-dependent thermal drift, and built-in interactions.
+It distinguishes the implemented approximations from exact finite-rotation
+and configuration-dependent hydrodynamic formulations.
