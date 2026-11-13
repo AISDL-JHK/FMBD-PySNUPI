@@ -36,7 +36,8 @@ def test_live_read_and_locked_publication(tmp_path,monkeypatch):
     assert not list(tmp_path.glob('*.tmp'))
 
 
-def test_observer_final_frame_units_and_linker_topology(tmp_path):
+@pytest.mark.parametrize('coordinate_scale', [1.0, 10.0])
+def test_observer_final_frame_units_and_linker_topology(tmp_path, coordinate_scale):
     bodies={}
     for index,name in enumerate(('a','b')):
         model=SimpleNamespace(n_node=1,connectivity=np.empty((0,2),dtype=int),metadata={})
@@ -46,9 +47,11 @@ def test_observer_final_frame_units_and_linker_topology(tmp_path):
     sim=SimpleNamespace(system=SimpleNamespace(bodies=bodies),last_completed_step=None)
     context=SimpleNamespace(dt=5.)
     pdb=tmp_path/'system.pdb'
-    PDBTopologyWriter(pdb,inter_body_bonds=[InterBodyBond('a',0,'b',0)]).on_start(sim,context)
+    PDBTopologyWriter(pdb,inter_body_bonds=[InterBodyBond('a',0,'b',0)],
+                      coordinate_scale=coordinate_scale).on_start(sim,context)
     assert 'CONECT    1    2' in pdb.read_text()
-    writer=DCDTrajectoryWriter(tmp_path/'trajectory.dcd',every=2,publish_every=1)
+    writer=DCDTrajectoryWriter(tmp_path/'trajectory.dcd',every=2,publish_every=1,
+                               coordinate_scale=coordinate_scale)
     writer.on_start(sim,context)
     assert len(read_frames(writer.path))==1
     for step in range(5):
@@ -58,7 +61,7 @@ def test_observer_final_frame_units_and_linker_topology(tmp_path):
         writer.on_step(sim,SimpleNamespace(context=SimpleNamespace(step=step)))
     writer.on_finish(sim)
     frames=read_frames(writer.path)
-    np.testing.assert_allclose(frames[:,0,0],[0,20,40,50])
+    np.testing.assert_allclose(frames[:,0,0],np.array([0,2,4,5])*coordinate_scale)
     assert len(frames)==4
 
 

@@ -28,6 +28,25 @@ From the repository root, install with `python -m pip install -e .`.
 PDB/DCD writing uses NumPy and does not require MDAnalysis. The optional
 `.[trajectory]` extra installs MDAnalysis for reading and inspecting outputs.
 
+
+### Aqueous self-assembly
+
+`FMBD.assembly` adds MC/FMBD orchestration using the existing `FMBDSystem`,
+body models and integrator. `PotentialInteraction` accepts a Torch potential
+(with automatic nodal forces and spatial moments) or a matching analytic force.
+MC uses an explicit conservative energy contract; force-only and global
+interactions remain in FMBD. Binding sites, docking/release rules and post-dock
+relaxation are declarative inputs. Versioned checkpoints preserve cluster
+geometry, mobility, physical time, relaxation deadlines and RNG state.
+
+See the [Korean assembly guide](docs/assembly.md) and the short, CPU-default
+[custom potential example](examples/assembly_custom_potential.py).
+The optional `CampaignAssemblySimulation` preserves the calibrated accelerated
+capture/Morse/DH experiment as a packaged preset. Its CUDA dependencies are
+available via `.[assembly-cuda12]` or `.[assembly-cuda13]`; normal assembly
+imports need only NumPy/Torch. Arbitrary user functions use the Torch evaluation
+path and do not automatically acquire fused CUDA-packet performance.
+
 ### Safe live trajectories
 
 `DCDTrajectoryWriter(path, every=100, publish_every=10)` saves coordinates

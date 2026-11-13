@@ -11,6 +11,10 @@ from .core import (
 )
 from .dynamics import IntegratorOptions, OverdampedFMBDIntegrator
 from .interaction import (
+    BatchedBindingInteraction,
+    DockingMorseParameters,
+    DockingCalibration,
+    calibrate_docking_morse,
     CollectiveAxialTorsionInteraction,
     DebyeHuckelInteraction,
     EulerBernoulliBeamInteraction,
@@ -28,6 +32,10 @@ from .protocol import PiecewiseProtocol, SimulationContext
 from .simulation import Simulation, StepResult
 
 __all__ = [
+    "BatchedBindingInteraction",
+    "DockingMorseParameters",
+    "DockingCalibration",
+    "calibrate_docking_morse",
     "Body",
     "BodyModel",
     "BodyState",

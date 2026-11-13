@@ -11,6 +11,9 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "torch>=2.0"]
 
 [project.optional-dependencies]
+assembly-cuda12 = ["scipy>=1.10", "cupy-cuda12x[ctk]>=14.2,<15"]
+assembly-cuda13 = ["scipy>=1.10", "cupy-cuda13x[ctk]>=14.2,<15"]
+calibration = ["scipy>=1.10"]
 test = ["pytest>=7", "scipy>=1.10"]
 trajectory = ["MDAnalysis>=2.0"]
 legacy-numpy-cupy = ["scipy>=1.10"]

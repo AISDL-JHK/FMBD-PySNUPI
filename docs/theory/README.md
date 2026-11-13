@@ -70,3 +70,9 @@ $$
 한 단계의 계산은 형상 복원, 내부 복원력과 상호작용 힘의 평가, 노드 힘의 일반화 힘 투영, 확률적 상태 갱신으로 구성된다. 기본 midpoint 적분은 중간 상태에서도 형상과 힘을 다시 평가한다. 물체와 연결자의 batching은 같은 수식을 묶어 계산하는 실행 방식이다.
 
 관련 구현은 [물체 모델](../../src/FMBD/core/body.py), [형상 복원](../../src/FMBD/core/reconstruction.py), [힘 투영](../../src/FMBD/core/projection.py), [탄성](../../src/FMBD/core/elasticity.py), [적분기](../../src/FMBD/dynamics/overdamped.py), [시뮬레이션 조립](../../src/FMBD/simulation.py)이다. PySNUPI 쪽 이론은 [모드 기반 선형 ROM](https://github.com/AISDL-JHK/PySNUPI/blob/main/docs/theory/linear_rom.md)과 [공통 유한 회전 역학](https://github.com/AISDL-JHK/PySNUPI/blob/main/docs/theory/common.md)에 정리되어 있다.
+
+
+## MC/FMBD 자기조립
+
+클러스터 이동도, MC/FMBD 공통 물리시계, 보존 퍼텐셜 계약과 도킹 후
+relaxation의 가정은 [자기조립 모듈 가이드](../assembly.md)를 참고하세요.

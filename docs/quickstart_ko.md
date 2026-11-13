@@ -105,6 +105,136 @@ system.add_interaction(
 넣습니다. Debye–Hückel interaction은 이 값을 이용해 Debye length와
 Verlet neighbor list를 자동으로 갱신합니다.
 
+결합 노드의 **상보적인 쌍만** 반발에서 제외하려면 `excluded_pairs`를 사용합니다.
+각 행은 body `a`, body `b`의 0-based 노드 번호입니다.
+
+```python
+system.add_interaction(DebyeHuckelInteraction(
+    "a", "b", charge=0.7,
+    excluded_pairs=linker_pairs,  # 예: [[a_h0, b_h0], ..., [a_h5, b_h5]]
+))
+```
+
+`excluded_nodes_a/b`는 해당 노드와 상대 body의 모든 노드 사이 반발을 제거합니다.
+`excluded_pairs`는 지정한 쌍만 제거하므로 주변 DNA와의 반발은 유지됩니다.
+GPU에서는 이웃 목록 생성 시에만 pair exclusion을 필터링합니다.
+실행 중 exclusion을 바꾸면 interaction의 `initialize`를 다시 호출해야 합니다.
+
+결합부 주변까지 제외하려면 **의도한 밀착 형상**에서 두 접합부의 영역을 정하고
+그 영역 사이의 쌍을 고정합니다. 아래의 6 nm는 사용자가 선택하는 영역 크기입니다.
+
+```python
+from FMBD.interaction import docked_interface_exclusions
+
+interface_pairs = docked_interface_exclusions(
+    docked_x_a, docked_x_b, linker_pairs, radius_nm=6.0,
+)
+system.add_interaction(DebyeHuckelInteraction(
+    "a", "b", excluded_pairs=interface_pairs,
+))
+```
+
+각 body에서 결합 노드 중 하나와 반경 이내에 있는 노드들을 선정한 뒤,
+두 영역 사이의 모든 쌍을 제외합니다. 각 영역과 상대 body의 나머지 부분 사이에는
+반발이 유지됩니다. 임의 초기 배치나 매 스텝 좌표로 이 목록을 다시 만들지 않습니다.
+여러 접합부가 있으면 각 접합부의 밀착 형상에서 따로 산정하고 목록을 합칩니다.
+
+### 여러 body의 거리 기반 결합을 한 배치로 계산
+
+`BatchedBindingInteraction`의 각 행은 `(body_a, node_a, body_b, node_b)`입니다.
+모든 후보 body/접합부의 상보적인 노드 쌍을 **한 인스턴스**에 넣습니다.
+아래 준비용 반복문은 적분을 시작하기 전에 한 번 실행합니다.
+
+```python
+from FMBD import BatchedBindingInteraction
+
+binding_rows, binding_rest = [], []
+for a, b in candidate_body_pairs:
+    for (i, j), r0 in zip(linker_pairs, docked_rest_distances_nm):
+        binding_rows.append((a, int(i), b, int(j)))
+        binding_rest.append(float(r0))
+
+system.add_interaction(BatchedBindingInteraction(
+    pairs=binding_rows,
+    rest_distance_nm=binding_rest,
+    width_nm=1.0, depth_kbt=2.0, temperature=300.0,
+    switch_on_nm=4.0, cutoff_nm=6.0,
+))
+```
+
+각 쌍의 에너지는 `-kBT log(1 + expm1(depth_kbt) S(r)
+exp(-(r-r0)^2/(2 width_nm^2)))`입니다. 4–6 nm 구간의 C3 스위치와
+그 도함수까지 힘에 포함합니다. 모든 쌍의 거리와 힘은 Torch 배열로 함께 계산하며,
+반복되는 접합 노드의 힘을 합산한 뒤 body별 힘·토크·모드 힘으로 직접 투영합니다.
+서로 다른 노드·모드 개수의 body도 같은 device/dtype에서 사용할 수 있습니다.
+에너지는 diagnostics를 요청할 때만 계산합니다. 위 파라미터는 시험용 값입니다.
+
+이 interaction은 DH 제외 목록을 변경하지 않습니다. 접합부별 고정 제외 목록은
+앞 절처럼 별도로 설정합니다. 결합 후보/물성/모델을 변경하면 다시 초기화합니다.
+여러 후보가 같은 결합 자리를 공유할 때의 단일 점유 제한이나 MC–FMBD 전환은
+이 연속 퍼텐셜이 아닌 조립 컨트롤러에서 정해야 합니다.
+
+### DH를 포함한 밀착 평형 보정
+
+인력 단독의 최소 거리에 도달해도 주변 노드의 DH 반발은 남을 수 있습니다.
+`DockingMorseParameters`를 지정하면 넓은 포획 퍼텐셜에 짧은 거리의 Morse
+항을 더합니다. 모든 후보의 인력·반발·모드 투영은 기존 Torch 배치에서 처리합니다.
+
+```python
+from FMBD import calibrate_docking_morse, BatchedBindingInteraction
+
+# xa, xb: 의도한 밀착 상태의 전역 노드 좌표
+# pairs: 그 연결면의 (node_a, node_b) 배열
+# force_b, torque_b: 이 상태에서 DH 등 기존 상호작용이 B에 가하는 힘·토크
+# origin_b: torque_b를 계산한 전역 기준점
+calibration = calibrate_docking_morse(
+    xa, xb, pairs,
+    force_on_b_pN=force_b,
+    torque_on_b_pN_nm=torque_b,
+    torque_origin_b_nm=origin_b,
+    depth_kbt=8.0, inverse_range_nm=3.0,
+    switch_on_nm=1.0, cutoff_nm=2.0,
+)
+binding = BatchedBindingInteraction(
+    [("a", int(i), "b", int(j)) for i, j in pairs],
+    rest_distance_nm=calibration.target_distances_nm,
+    depth_kbt=8.0, width_nm=1.0,
+    docking=calibration.parameters,
+)
+system.add_interaction(binding)
+```
+
+Morse 항은 `D*(exp(-2*a*(r-rm))-2*exp(-a*(r-rm)))`에 별도의 C3
+스위치를 곱한 형태입니다. 에너지와 힘에 스위치 미분을 모두 포함합니다.
+보정기는 목표 자세에서 힘·토크를 상쇄하는 인장력을 구하고, 그 인장력이
+작용하도록 Morse 단독 최소점 `rm`을 목표 간격보다 작게 설정합니다.
+`docking=None`은 기존 포획 항만 사용합니다. Morse 항의 깊이는 포획 항에
+추가되는 값이며, 두 깊이의 합이 기존 결합 자유에너지를 보존하지는 않습니다.
+
+보정은 준비 단계의 CPU/SciPy 계산입니다. 준비 환경에는
+`pip install -e ".[calibration]"`으로 선택 의존성을 설치할 수 있습니다.
+보정된 파라미터를 사용하는 Torch 실행 환경은 SciPy가 없어도 됩니다.
+실행 중에는 정전기를 상쇄하는
+동적 외력을 추가하지 않고, 보정된 고정 퍼텐셜과 DH를 각각 계산합니다.
+기하·염농도·전하·DH 제외 목록이 바뀌면 다시 보정합니다. 기준점에서의
+힘·토크 균형은 전체 형상에 대한 안정성이나 유한온도 평균 거리를 보장하지
+않으므로, 합산 곡률과 내부 모드 이완도 확인해야 합니다. 이 파라미터들은
+주어진 거친 모델의 평형 보정용이며 9nt 결합 친화도의 실험적 추정값은 아닙니다.
+
+### MC–FMBD 자기조립 전환
+
+`FMBD.assembly.AssemblySimulation`이 기존 `FMBDSystem` 위에서 MC/FMBD의
+공통 물리시계와 전환, 도킹·해제 및 도킹 후 relaxation을 관리합니다.
+결합 부위와 도킹 조건은 `BindingSite`·`DockingRule`로 전달합니다.
+유한 범위를 명시한 보존 퍼텐셜은 상호작용 범위 밖에서 MC를 사용할 수 있고,
+힘만 제공되거나 상호작용 범위가 알려지지 않은 경우에는 관련 body를 FMBD로
+유지합니다. 진단용 에너지 값을 MC 에너지로 자동 해석하지 않습니다.
+
+일반 Torch 경로와 기존 가속 프리셋의 전환 조건·시간 간격·이동도 근사 및
+검증 범위는 [자기조립 모듈 가이드](assembly.md)에 설명되어 있습니다.
+여기서 사용한 확산 MC의 유한 시간 간격이 실험 결합률이나 정확한 최초 도달
+시간을 보장하지는 않습니다.
+
 새 물리는 `compute(system, context, diagnostics)`가 `InteractionResult`를
 반환하도록 작성한 뒤 `system.add_interaction(...)`으로 넣습니다.
 
@@ -119,8 +249,9 @@ observers = [
 
 PDB는 시작 시 한 번 생성하며 각 body의 internal connectivity와 선택한
 `InterBodyBond`를 포함합니다. DCD는 초기 프레임, `every` 간격 프레임,
-그리고 마지막 프레임을 기록합니다. 내부 단위는 nm이고, PDB/DCD를 쓸 때만
-Å로 변환합니다.
+그리고 마지막 프레임을 기록합니다. 내부 좌표와 기본 PDB/DCD 출력 단위는
+nm입니다. Å 출력이 필요하면 두 writer 모두 `coordinate_scale=10.0`으로
+설정합니다.
 
 실시간 DCD는 `.<파일명>.stream`에 프레임을 기록하고, 완전한 기록의
 snapshot을 `trajectory.dcd`로 원자적으로 교체합니다. 프레임마다 기록
@@ -175,3 +306,14 @@ python examples/baseline_two_body.py
 - full production 실행 전에는 Brownian noise를 끄고 짧은 deterministic
   regression을 먼저 수행하세요.
 - package import는 대소문자를 구분합니다: `from FMBD import ...`.
+
+
+## 수용액 자기조립 추가 모듈
+
+기존 `FMBDSystem`을 `FMBD.assembly.AssemblySimulation`에 전달하면 강체 MC와
+FMBD 전환, 결합체 이동도, 결합 부위·도킹·해제, 도킹 후 relaxation 및 재시작을
+관리할 수 있습니다. 커스텀 상호작용은 `PotentialInteraction`에 에너지 함수를
+제공하거나 일치하는 해석적 힘을 함께 제공합니다.
+
+설치 옵션, 단위, API와 예제는 [자기조립 가이드](assembly.md)를 참고하세요.
+기존 가속 실험은 별도 `CampaignAssemblySimulation` 호환 경로로 제공됩니다.

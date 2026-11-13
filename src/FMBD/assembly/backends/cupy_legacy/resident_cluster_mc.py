@@ -1,0 +1,407 @@
+"""GPU-resident heterogeneous rigid-cluster MC packets for this campaign.
+
+The dense noise tape uses the existing CuPy RNG but changes draw grouping.
+Per-step covariance, midpoint poses, sequential MH and endpoint gates remain.
+"""
+import math
+import numpy as np
+import cupy as cp
+from .batched_mc import BatchedRigidMC
+from .gpu_neighbor_list import PreallocatedNeighborBuilder
+
+
+CUDA = r'''
+#define RINF __longlong_as_double(0x7ff0000000000000ULL)
+#define RNAN __longlong_as_double(0x7ff8000000000000ULL)
+#define RG 64
+#define RT 256
+__device__ double rsum(double v,double* s){
+ s[threadIdx.x]=v;__syncthreads();for(int d=128;d;d>>=1){if(threadIdx.x<d)s[threadIdx.x]+=s[threadIdx.x+d];__syncthreads();}
+ double r=s[0];__syncthreads();return r;
+}
+__device__ double rmin(double v,double* s){
+ s[threadIdx.x]=v;__syncthreads();for(int d=128;d;d>>=1){if(threadIdx.x<d)s[threadIdx.x]=fmin(s[threadIdx.x],s[threadIdx.x+d]);__syncthreads();}
+ double r=s[0];__syncthreads();return r;
+}
+__device__ double rmax(double v,double* s){return -rmin(-v,s);}
+__device__ double rswitch(double r,double a,double b){
+ double z=fmin(1.,fmax(0.,(r-a)/(b-a))),t=1.-z;return t*t*t*t*(1.+z*(4.+z*(10.+20.*z)));
+}
+__device__ double rmargin(double reach,double box,const double* a,const double* b){
+ return 1.e-10+128.*2.2204460492503131e-16*(reach+box+fabs(a[0])+fabs(a[1])+fabs(a[2])+fabs(b[0])+fabs(b[1])+fabs(b[2]));
+}
+// Stable compaction: contiguous chunks preserve ascending body-pair order.
+__device__ int rcompact(const int* flags,int* output,int size){
+ __shared__ int offsets[RT],count;int tid=threadIdx.x,chunk=(size+RT-1)/RT,begin=tid*chunk,end=min(size,begin+chunk),num=0;
+ for(int k=begin;k<end;++k)num+=flags[k]!=0;offsets[tid]=num;__syncthreads();
+ if(tid==0){int sum=0;for(int k=0;k<RT;++k){int v=offsets[k];offsets[k]=sum;sum+=v;}count=sum;}__syncthreads();
+ int at=offsets[tid];for(int k=begin;k<end;++k)if(flags[k])output[at++]=k;__syncthreads();return count;
+}
+struct RC {
+ int n,m,g,E;double box;double* C;double* R;const double* B;const int* group;
+ const double* nodes;const double* offsets;const double* orient;const int* starts;const int* members;
+ double* c;double* br;double* x;double* tc;double* tr;double* tx;double* bounds;double* tb;
+ const int* bp;const unsigned char* allowed;const unsigned char* freeports;const double* bind;const double* p;
+ int* slots;int* counts;int* lists;double* refs;int* used;int* error;int* request;double* scratch;int* current_valid;int* trial_valid;
+};
+__device__ void rbody(RC& z,int body,const double* cc,const double* rr,bool trial){
+ double* c=(trial?z.tc:z.c)+3*body;double* r=(trial?z.tr:z.br)+9*body;
+ const double* o=z.offsets+3*body;const double* t=z.orient+9*body;
+ for(int a=0;a<3;++a){
+  c[a]=cc[a]+rr[3*a]*o[0]+rr[3*a+1]*o[1]+rr[3*a+2]*o[2];
+  for(int b=0;b<3;++b)r[3*a+b]=rr[3*a]*t[b]+rr[3*a+1]*t[3+b]+rr[3*a+2]*t[6+b];
+ }
+}
+__device__ void rnodes(RC& z,int moved,const double* cc,const double* rr,bool trial){
+ int begin=z.starts[moved],num=z.starts[moved+1]-begin;
+ for(int k=threadIdx.x;k<num*z.m;k+=RT){
+  int i=z.members[begin+k/z.m],node=k%z.m;const double* y=z.nodes+3*(i*z.m+node);
+  double* out=(trial?z.tx:z.x)+3*(i*z.m+node);
+  for(int a=0;a<3;++a)out[a]=rr[3*a]*y[0]+rr[3*a+1]*y[1]+rr[3*a+2]*y[2]+cc[a];
+ }
+ for(int k=threadIdx.x;k<num;k+=RT)rbody(z,z.members[begin+k],cc,rr,trial);
+ __syncthreads();
+}
+__device__ void rpair_nodes(RC& z,int i,int j,const double* cc,const double* rr,bool trial){
+ int* valid=trial?z.trial_valid:z.current_valid;
+ // Snapshot flags before any thread can mark the completed transform valid.
+ bool need_i=z.group[i]>=0&&!valid[i],need_j=z.group[j]>=0&&!valid[j];
+ for(int k=threadIdx.x;k<2*z.m;k+=RT){int body=k<z.m?i:j,node=k%z.m;
+  if(!(k<z.m?need_i:need_j))continue;int moved=z.group[body];
+  const double* y=z.nodes+3*(body*z.m+node);const double* r=rr+9*moved;double* out=(trial?z.tx:z.x)+3*(body*z.m+node);
+  for(int q=0;q<3;++q)out[q]=r[3*q]*y[0]+r[3*q+1]*y[1]+r[3*q+2]*y[2]+cc[3*moved+q];}
+ __syncthreads();
+ if(threadIdx.x==0){if(need_i)valid[i]=1;if(need_j)valid[j]=1;}
+ __syncthreads();
+}
+__device__ double rdist(RC& z,int i,int j,int u,int v,int moved){
+ bool aa=z.group[i]==moved&&moved>=0,bb=z.group[j]==moved&&moved>=0;
+ const double* a=(aa?z.tx:z.x)+3*(i*z.m+u);const double* b=(bb?z.tx:z.x)+3*(j*z.m+v);
+ const double* ca=(aa?z.tc:z.c)+3*i;const double* cb=(bb?z.tc:z.c)+3*j;
+ double d2=0.;for(int q=0;q<3;++q){double d=b[q]-z.box*nearbyint((cb[q]-ca[q])/z.box)-a[q];d2+=d*d;}return d2;
+}
+__device__ double rpair(RC& z,int i,int j,int moved,bool energy,double* minimum){
+ int tid=threadIdx.x;rpair_nodes(z,i,j,z.C,z.R,false);bool aa=z.group[i]==moved&&moved>=0,bb=z.group[j]==moved&&moved>=0;
+ const double* xa=(aa?z.tx:z.x)+3*i*z.m;const double* xb=(bb?z.tx:z.x)+3*j*z.m;
+ const double* ca=(aa?z.tc:z.c)+3*i;const double* cb=(bb?z.tc:z.c)+3*j;
+ double shift[3];for(int q=0;q<3;++q)shift[q]=-z.box*nearbyint((cb[q]-ca[q])/z.box);
+ if(energy){double d2=0.;for(int q=0;q<3;++q){double d=cb[q]+shift[q]-ca[q];d2+=d*d;}
+  double reach=(aa?z.tb:z.bounds)[i]+(bb?z.tb:z.bounds)[j]+6.;
+  reach+=rmargin(reach,z.box,ca,cb);
+  if(d2>reach*reach){*minimum=RINF;return 0.;}}
+ __shared__ int slot,build,prefix[RT];
+ if(tid==0){slot=z.slots[i*z.n+j];build=0;
+  if(slot<0){if(*z.used>=z.E){*z.error=1;}else{slot=(*z.used)++;z.slots[i*z.n+j]=slot;build=1;}}}
+ __syncthreads();if(*z.error)return RNAN;
+ double* ref=z.refs+(long long)slot*6*z.m;
+ if(!build){double ma=0.,mb=0.;for(int k=tid;k<z.m;k+=RT){double a=0.,b=0.;
+   for(int q=0;q<3;++q){double u=xa[3*k+q]-ref[3*k+q],v=xb[3*k+q]+shift[q]-ref[3*z.m+3*k+q];a+=u*u;b+=v*v;}
+   ma=fmax(ma,a);mb=fmax(mb,b);}
+  double am=rmax(ma,z.scratch),bm=rmax(mb,z.scratch);
+  if(tid==0)build=sqrt(am)+sqrt(bm)>2.;__syncthreads();}
+ if(build&&moved<0){if(tid==0){*z.error=2;z.request[0]=i;z.request[1]=j;z.request[2]=slot;}__syncthreads();return RNAN;}
+ int* list=z.lists+(long long)slot*z.m*z.m;
+ if(build){int count=0;for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)++count;
+  prefix[tid]=count;__syncthreads();if(tid==0){int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}z.counts[slot]=sum;}__syncthreads();
+  int pos=prefix[tid];for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)list[pos++]=k;
+  for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}__syncthreads();}
+ double value=0.,near=RINF;
+ const unsigned char* allowed=z.allowed+12*(i*z.n+j);
+ for(int k=tid;k<z.counts[slot];k+=RT){int pair=list[k],u=pair/z.m,v=pair%z.m;
+  double d=sqrt(rdist(z,i,j,u,v,moved));near=fmin(near,d);
+  if(energy&&d<=z.p[0]){bool excluded=false;for(int b=0;b<12;++b)if(allowed[b]&&u==z.bp[2*b]&&v==z.bp[2*b+1])excluded=true;
+   if(!excluded){double r=fmax(d,z.p[1]);value+=(z.p[2]*exp(-z.p[3]*r)/r-z.p[4]+z.p[5]*fmax(z.p[1]-d,0.))/z.p[6];}}}
+ if(energy&&tid<12&&allowed[tid]){double d=sqrt(rdist(z,i,j,z.bp[2*tid],z.bp[2*tid+1],moved));const double* b=z.bind+4*(tid%6);
+  value-=log1p(z.p[7]*exp(-.5*(d-b[0])*(d-b[0]))*rswitch(d,4.,6.));
+  double e=exp(-b[3]*(d-b[1]));value+=b[2]*(e*e-2.*e)*rswitch(d,1.,2.);}
+ double result=energy?rsum(value,z.scratch):0.;double md=rmin(near,z.scratch);
+ *minimum=z.counts[slot]?md:10.5;return result;
+}
+extern "C" __global__ void cluster_packet(
+ double* C,double* R,const double* B,const int* group,const int* starts,const int* members,
+ const double* nodes,const double* offsets,const double* orient,const double* body_radius,
+ const double* cluster_radius,double* c,double* br,double* x,double* tc,double* tr,double* tx,
+ double* bounds,double* tb,const int* bp,const unsigned char* allowed,const unsigned char* freeports,
+ const double* bind,const double* p,int* slots,int* counts,int* lists,double* refs,int* used,int* request,
+ double* energies,double* proposed,double* lower,int* candidates,double* backup,
+ double* trialC,double* trialR,int* pairflags,
+ const double* noise,const double* keys,const double* logu,int K,int N,int M,int G,int E,
+ double box,double begin,double end,double output_at,double handoff,double fixed_h,int events,
+ double* result,double* traces,int trace){
+ int tid=threadIdx.x;
+ __shared__ double scratch[RT],clock,h,gap,minport,protection,oldtotal,newtotal;
+ __shared__ unsigned long long stamp,cycles[4];
+ // Validity is kernel-local; every launch starts cold, including external pose/shape updates.
+ __shared__ int current_valid[RG],trial_valid[RG];
+ __shared__ int error,completed,attempts,accepted,buffer,reason,ncandidate,permutation[RG],interacting[RG],accept;
+ if(tid==0){error=completed=attempts=accepted=buffer=reason=0;clock=begin;gap=minport=protection=RINF;stamp=clock64();for(int k=0;k<4;++k)cycles[k]=0;}
+ RC z={N,M,G,E,box,C,R,B,group,nodes,offsets,orient,starts,members,c,br,x,tc,tr,tx,bounds,tb,bp,allowed,freeports,bind,p,slots,counts,lists,refs,used,&error,request,scratch,current_valid,trial_valid};
+ for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
+ __syncthreads();
+ for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
+ for(int step=0;step<=K;++step){
+  if(trace)for(int k=tid;k<12*G;k+=RT)traces[(long long)completed*12*G+k]=k<3*G?C[k]:R[k-3*G];
+  // Current minimum distances are reusable only inside this sweep, before any pose commit.
+  if(!events){for(int k=tid;k<N*N;k+=RT)lower[k]=RNAN;__syncthreads();}
+  if(events){
+   for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
+   double best=RINF;
+   for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;double lo=RINF;
+    if(i<j){double d2=0.;for(int q=0;q<3;++q){double d=c[3*j+q]-c[3*i+q];d-=box*nearbyint(d/box);d2+=d*d;}
+     lo=sqrt(d2)-bounds[i]-bounds[j];if(group[i]!=group[j]&&lo>8.5)best=fmin(best,lo);}
+    lower[k]=RNAN;pairflags[k]=i<j&&lo<=8.5;
+   }
+   double far=rmin(best,scratch);
+   int count=rcompact(pairflags,candidates,N*N);if(tid==0){gap=far;minport=RINF;ncandidate=count;}
+   __syncthreads();
+   for(int v=0;v<ncandidate;++v){int i=candidates[v]/N,j=candidates[v]%N;
+    rpair_nodes(z,i,j,C,R,false);
+    if(group[i]!=group[j]){double minimum;rpair(z,i,j,-1,false,&minimum);if(tid==0){gap=fmin(gap,minimum);if(!error)lower[i*N+j]=minimum;}__syncthreads();if(error)break;}
+    double d=RINF;if(tid<12&&freeports[12*(i*N+j)+tid])d=sqrt(rdist(z,i,j,bp[2*tid],bp[2*tid+1],-1));
+    double md=rmin(d,scratch);if(tid==0)minport=fmin(minport,md);__syncthreads();
+   }
+   if(error){if(tid==0)reason=error==1?4:6;break;}
+   double near=RINF;
+   for(int i=tid;i<G;i+=RT){double mine=RINF;if(G==1)mine=box*.25;
+    else for(int j=0;j<G;++j)if(i!=j){double d2=0.;for(int q=0;q<3;++q){double d=C[3*i+q]-C[3*j+q];d-=box*nearbyint(d/box);d2+=d*d;}
+     mine=fmin(mine,.5*(sqrt(d2)-cluster_radius[i]-cluster_radius[j]-7.));}near=fmin(near,mine);}
+   double radius=rmin(near,scratch);if(tid==0){protection=radius;if(minport<handoff-1.e-9)reason=1;else if(minport<=handoff+1.e-9)reason=7;else if(gap>8.5&&radius>=110.-1.e-9)reason=2;}__syncthreads();
+   if(reason)break;
+  }
+  if(tid==0){if(clock>=end)reason=3;else if(clock>=output_at)reason=5;}__syncthreads();if(reason)break;
+  if(tid==0){unsigned long long t=clock64();cycles[0]+=t-stamp;stamp=t;}__syncthreads();
+  if(completed==K)break;
+  if(tid==0){h=fixed_h>0.?fixed_h:(gap<=8.5?1.e-5:fmin(.001,fmax(1.e-5,pow(.1*fmax(.05,gap-6.),2.)/(4.*154.4038628574113))));
+   h=fmin(h,fmax(0.,(end-clock)/1.e6));if(h<=0.)reason=3;}
+  __syncthreads();if(reason)break;
+
+  for(int k=tid;k<12*G;k+=RT)backup[k]=k<3*G?C[k]:R[k-3*G];
+  if(tid<G){
+   int moved=tid,rank=0;double key=keys[step*G+tid];for(int j=0;j<G;++j)rank+=(keys[step*G+j]<key||(keys[step*G+j]==key&&j<tid));permutation[rank]=tid;
+   interacting[tid]=0;double ee[6],half[9],full[9],u[3];
+   for(int q=0;q<6;++q){ee[q]=0.;for(int j=0;j<6;++j)ee[q]+=B[36*moved+6*q+j]*noise[(step*G+moved)*6+j];ee[q]*=sqrt(h);}
+   exponential(.5*ee[3],.5*ee[4],.5*ee[5],half);exponential(ee[3],ee[4],ee[5],full);
+   for(int q=0;q<3;++q)u[q]=half[3*q]*ee[0]+half[3*q+1]*ee[1]+half[3*q+2]*ee[2];
+   const double* rr=R+9*moved;for(int q=0;q<3;++q){trialC[3*moved+q]=C[3*moved+q]+rr[3*q]*u[0]+rr[3*q+1]*u[1]+rr[3*q+2]*u[2];
+    for(int b=0;b<3;++b)trialR[9*moved+3*q+b]=rr[3*q]*full[b]+rr[3*q+1]*full[3+b]+rr[3*q+2]*full[6+b];}
+  }
+  __syncthreads();
+  for(int i=tid;i<N;i+=RT){trial_valid[i]=0;int moved=group[i];if(moved>=0)rbody(z,i,trialC+3*moved,trialR+9*moved,true);
+   else{for(int q=0;q<3;++q)tc[3*i+q]=c[3*i+q];for(int q=0;q<9;++q)tr[9*i+q]=br[9*i+q];}
+   tb[i]=radius_bound(tr+9*i,body_radius[i]);}
+  __syncthreads();
+  // Screen all four old/trial choices before any sequential MH decision.
+  for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;bool hit=false;
+   if(i<j&&group[i]!=group[j]&&(group[i]>=0||group[j]>=0))
+    for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;const double* ca=(aa?tc:c)+3*i;const double* cb=(bb?tc:c)+3*j;
+     for(int q=0;q<3;++q){double d=cb[q]-ca[q];d-=box*nearbyint(d/box);d2+=d*d;}
+     double reach=(aa?tb:bounds)[i]+(bb?tb:bounds)[j]+fmax(6.,p[0]);reach+=rmargin(reach,box,ca,cb);hit|=d2<=reach*reach;}
+   pairflags[k]=hit;
+  }
+  __syncthreads();int count=rcompact(pairflags,candidates,N*N);if(tid==0)ncandidate=count;__syncthreads();
+  if(tid==0){unsigned long long t=clock64();cycles[1]+=t-stamp;stamp=t;}__syncthreads();
+  // A node-distance certificate proves zero DH and capture energy for all
+  // four choices. Omitted Verlet entries are at least 8.5 nm away now.
+  for(int v=0;v<ncandidate;++v){int i=candidates[v]/N,j=candidates[v]%N;double minimum=lower[i*N+j];
+   if(isnan(minimum)){rpair(z,i,j,-1,false,&minimum);if(error)break;}
+   rpair_nodes(z,i,j,trialC,trialR,true);
+   double ma=0.,mb=0.;double oldshift[3];for(int q=0;q<3;++q)oldshift[q]=-box*nearbyint((c[3*j+q]-c[3*i+q])/box);
+   for(int k=tid;k<M;k+=RT){double da=0.;for(int q=0;q<3;++q){double d=tx[3*(i*M+k)+q]-x[3*(i*M+k)+q];da+=d*d;}ma=fmax(ma,da);
+    for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double db=0.;for(int q=0;q<3;++q){
+     double sh=-box*nearbyint(((bb?tc:c)[3*j+q]-(aa?tc:c)[3*i+q])/box);
+     double d=(bb?tx:x)[3*(j*M+k)+q]+sh-x[3*(j*M+k)+q]-oldshift[q];db+=d*d;}mb=fmax(mb,db);}}
+   double am=rmax(ma,scratch),bm=rmax(mb,scratch);double capture=0.;
+   if(tid<12&&allowed[12*(i*N+j)+tid])for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;for(int q=0;q<3;++q){
+    double sh=-box*nearbyint(((bb?tc:c)[3*j+q]-(aa?tc:c)[3*i+q])/box);
+    double d=(bb?tx:x)[3*(j*M+bp[2*tid+1])+q]+sh-(aa?tx:x)[3*(i*M+bp[2*tid])+q];d2+=d*d;}capture=fmax(capture,d2<=(6.+1.e-8)*(6.+1.e-8)?1.:0.);}
+   double cap=rmax(capture,scratch);
+   if(tid==0&&fmin(minimum,8.5)-sqrt(am)-sqrt(bm)>p[0]+1.e-8&&cap==0.){pairflags[i*N+j]=0;energies[i*N+j]=0.;}__syncthreads();
+  }
+  __syncthreads();
+  if(tid==0){unsigned long long t=clock64();cycles[2]+=t-stamp;stamp=t;}__syncthreads();
+  if(!error){
+   if(tid==0){int count=0;for(int v=0;v<ncandidate;++v){int pair=candidates[v];if(pairflags[pair]){candidates[count++]=pair;int i=pair/N,j=pair%N;if(group[i]>=0)interacting[group[i]]=1;if(group[j]>=0)interacting[group[j]]=1;}}ncandidate=count;}
+   __syncthreads();
+   if(tid<G&&!interacting[tid]){for(int q=0;q<3;++q)C[3*tid+q]=trialC[3*tid+q];for(int q=0;q<9;++q)R[9*tid+q]=trialR[9*tid+q];}
+   for(int i=tid;i<N;i+=RT)if(group[i]>=0&&!interacting[group[i]]){for(int q=0;q<3;++q)c[3*i+q]=tc[3*i+q];for(int q=0;q<9;++q)br[9*i+q]=tr[9*i+q];bounds[i]=tb[i];current_valid[i]=0;}
+  }
+  __syncthreads();int saved_attempts=attempts,saved_accepted=accepted;
+  if(tid==0){attempts+=G;for(int k=0;k<G;++k)accepted+=!interacting[k];}__syncthreads();
+  for(int position=0;position<G&&!error;++position){int moved=permutation[position];if(!interacting[moved])continue;
+   if(tid==0)oldtotal=newtotal=0.;__syncthreads();
+   for(int v=0;v<ncandidate;++v){int i=candidates[v]/N,j=candidates[v]%N;if(group[i]!=moved&&group[j]!=moved)continue;
+    double minimum;double old=energies[i*N+j];
+    if(isnan(old)){old=rpair(z,i,j,-1,true,&minimum);if(tid==0)energies[i*N+j]=old;__syncthreads();if(error)break;}
+    double next=rpair(z,i,j,moved,true,&minimum);if(tid==0){oldtotal+=old;newtotal+=next;proposed[i*N+j]=next;}__syncthreads();if(error)break;
+   }
+   if(error)break;
+   if(tid==0){double du=newtotal-oldtotal;accept=isfinite(du)&&(du<=0.||logu[step*G+moved]<-du);accepted+=accept;
+    if(accept){for(int q=0;q<3;++q)C[3*moved+q]=trialC[3*moved+q];for(int q=0;q<9;++q)R[9*moved+q]=trialR[9*moved+q];
+     for(int v=0;v<ncandidate;++v){int pair=candidates[v];if(group[pair/N]==moved||group[pair%N]==moved)energies[pair]=proposed[pair];}}}
+   __syncthreads();if(accept){int num=starts[moved+1]-starts[moved];
+    for(int k=tid;k<num;k+=RT){int i=members[starts[moved]+k];for(int q=0;q<3;++q)c[3*i+q]=tc[3*i+q];for(int q=0;q<9;++q)br[9*i+q]=tr[9*i+q];bounds[i]=tb[i];current_valid[i]=0;}}
+   __syncthreads();
+  }
+  if(error){for(int k=tid;k<12*G;k+=RT){if(k<3*G)C[k]=backup[k];else R[k-3*G]=backup[k];}__syncthreads();
+   for(int moved=0;moved<G;++moved)rnodes(z,moved,C+3*moved,R+9*moved,false);
+   for(int k=tid;k<N*N;k+=RT)energies[k]=RNAN;
+   for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
+   if(tid==0){attempts=saved_attempts;accepted=saved_accepted;reason=error==1?4:6;}__syncthreads();break;}
+  if(tid==0){unsigned long long t=clock64();cycles[3]+=t-stamp;stamp=t;}__syncthreads();
+  if(tid==0){++completed;clock+=h*1.e6;buffer+=h>1.e-5;}
+  __syncthreads();
+ }
+ if(tid==0){result[0]=reason;result[1]=completed;result[2]=clock;result[3]=attempts;result[4]=accepted;result[5]=buffer;result[6]=gap;result[7]=minport;result[8]=protection;result[9]=error;result[10]=*used;for(int k=0;k<4;++k)result[11+k]=cycles[k];for(int k=0;k<3;++k)result[15+k]=request[k];}
+}
+'''
+
+
+class ResidentClusterMC:
+    """Reusable packet state for up to 128 heterogeneous bodies/MC clusters.
+
+    Reasons: 0 packet complete, 1 handoff, 2 FPT opportunity, 3 physical
+    end, 4 capacity retry, 5 output time, 6 neighbor rebuild, 7 handoff
+    boundary requiring the original reduction. Reasons 4/6 are internal.
+    Geometry and energy kernels run on the world stream shared with Torch.
+    """
+    def __init__(self, world, pose_cuda):
+        self.w = world
+        self.pose_cuda = pose_cuda
+        if not 2<=world.n<=128:
+            raise ValueError('Resident cluster MC requires 2..128 bodies')
+        # Preserve the existing compiled layout for <=64 bodies. The four
+        # RG-sized shared arrays need a larger bound for the 94-body cohort;
+        # pair workspaces already use the actual dynamic body count.
+        self.body_capacity=64 if world.n<=64 else 128
+        code=CUDA.replace('#define RG 64',f'#define RG {self.body_capacity}')
+        self.module = cp.RawModule(code=pose_cuda+code, options=('--std=c++11', '--fmad=false'))
+        self.kernel = self.module.get_function('cluster_packet')
+        self.shared_memory_bytes=int(self.kernel.attributes['shared_size_bytes'])
+        shared_limit=int(cp.cuda.runtime.getDeviceProperties(world.device)['sharedMemPerBlock'])
+        if self.shared_memory_bytes>shared_limit:
+            raise ValueError(f'Resident cluster MC needs {self.shared_memory_bytes} shared bytes; device allows {shared_limit}')
+        self.signature = None
+        self.counters = dict(packets=0, sweeps=0, capacity_retries=0, list_rebuilds=0, layout_rebuilds=0)
+        self.neighbor_builder = PreallocatedNeighborBuilder(self)
+
+    def layout(self):
+        w = self.w
+        inactive = [cl for cl in w.clusters.values() if not any(i in w.active for i in cl.members)]
+        if not inactive:return False
+        if not hasattr(w, '_batched_mc'):w._batched_mc = BatchedRigidMC(w, self.pose_cuda)
+        engine = w._batched_mc
+        engine.layout(inactive)
+        if w.n>self.body_capacity or engine.g>self.body_capacity:
+            raise ValueError(f'Resident cluster MC exceeds its {self.body_capacity}-body/cluster workspace')
+        if self.signature == engine.signature:return True
+        self.engine = engine
+        n, m = w.n, w.model.n_node
+        self.group = engine.groups
+        starts, members = [0], []
+        for cl in inactive:members.extend(cl.members);starts.append(len(members))
+        self.starts, self.members = cp.asarray(starts, dtype=cp.int32), cp.asarray(members, dtype=cp.int32)
+        self.cluster_radius = cp.asarray([cl.radius for cl in inactive])
+        allowed = np.zeros((n, n, 12), dtype=np.uint8)
+        free = np.zeros_like(allowed)
+        for i in range(n):
+            for j in range(i+1,n):
+                allowed[i,j,w.energy.allowed(i,j)] = 1
+                for port, _, _ in w.eligible_ports(i,j):free[i,j,port*6:(port+1)*6] = 1
+        self.allowed, self.free = cp.asarray(allowed), cp.asarray(free)
+        self.bp = w.energy.pairs.astype(cp.int32)
+        self.bind = cp.stack((w.energy.rest,w.energy.dock_rest,w.energy.depth,w.energy.alpha),axis=1)
+        self.params = cp.asarray([w.energy.cutoff,w.energy.rmin,w.energy.prefactor,w.energy.kappa,
+                                  w.energy.shift,w.energy.cap,.013806504*300.,math.expm1(8.)])
+        self.slots = cp.full((n,n),-1,dtype=cp.int32)
+        self.used = cp.zeros(1,dtype=cp.int32)
+        self.energies = cp.full((n,n),cp.nan,dtype=cp.float64)
+        self.proposed = cp.empty_like(self.energies)
+        self.lower = cp.empty_like(self.energies)
+        self.candidates = cp.empty(n*n,dtype=cp.int32)
+        self.backup = cp.empty(12*engine.g,dtype=cp.float64)
+        self.trialC,self.trialR=cp.empty_like(engine.C),cp.empty_like(engine.R)
+        self.pairflags=cp.empty((n,n),dtype=cp.int32)
+        self.tc,self.tr = cp.empty_like(w.c),cp.empty_like(w.R)
+        self.tx = cp.empty_like(w.xyz)
+        self.bounds,self.tb = cp.empty(n),cp.empty(n)
+        self.result = cp.empty(18)
+        self.request=cp.zeros(3,dtype=cp.int32)
+        self.allocate(max(1,min(16,n*(n-1)//2)), preserve=False)
+        self.signature = engine.signature
+        self.counters['layout_rebuilds'] += 1
+        return True
+
+    def invalidate(self):
+        """External FPT/FMBD/pose updates leave geometry-valid lists reusable."""
+        if hasattr(self,'energies'):self.energies.fill(cp.nan)
+
+    def allocate(self, capacity, preserve=True):
+        m = self.w.model.n_node
+        counts = cp.empty(capacity,dtype=cp.int32)
+        lists = cp.empty((capacity,m*m),dtype=cp.int32)
+        refs = cp.empty((capacity,6*m),dtype=cp.float64)
+        if preserve and hasattr(self,'lists') and self.signature is not None:
+            counts[:self.capacity] = self.counts
+            lists[:self.capacity] = self.lists
+            refs[:self.capacity] = self.refs
+        self.counts,self.lists,self.refs = counts,lists,refs
+        self.capacity = capacity
+
+    def run_tape(self, noise, keys, uniform, *, end_ps=math.inf, output_at=math.inf,
+                 fixed_h=0., events=True, trace=False):
+        if not self.layout():return dict(reason=0,steps=0,time_ps=self.w.t_ps,attempts=0,accepted=0,buffer=0)
+        w,e = self.w,self.engine
+        n,m,g = w.n,w.model.n_node,e.g
+        K = len(noise)
+        noise=cp.ascontiguousarray(noise,dtype=cp.float64)
+        keys=cp.ascontiguousarray(keys,dtype=cp.float64)
+        logu=cp.ascontiguousarray(cp.log(cp.maximum(uniform,1.e-300)))
+        if noise.shape!=(K,g,6) or keys.shape!=(K,g) or logu.shape!=(K,g):raise ValueError('Unexpected resident noise tape')
+        traces=cp.empty((K+1,12*g) if trace else (1,),dtype=cp.float64)
+        if w.active:self.energies.fill(cp.nan)
+        if events and w.active:raise ValueError('Event packets require the pure-MC state')
+        if not events and fixed_h<=0.:raise ValueError('A fixed MC interval is required without event screening')
+        total=dict(reason=0,steps=0,time_ps=w.t_ps,attempts=0,accepted=0,buffer=0)
+        while True:
+            used_steps=total['steps']
+            self.kernel((1,),(256,),(
+                e.C,e.R,e.B,self.group,self.starts,self.members,e.nodes,e.offsets,e.orientations,w.body_radii,
+                self.cluster_radius,w.c,w.R,w.xyz,self.tc,self.tr,self.tx,self.bounds,self.tb,self.bp,self.allowed,
+                self.free,self.bind,self.params,self.slots,self.counts,self.lists,self.refs,self.used,self.request,
+                self.energies,self.proposed,self.lower,self.candidates,self.backup,self.trialC,self.trialR,self.pairflags,
+                noise[used_steps:],keys[used_steps:],logu[used_steps:],np.int32(K-used_steps),np.int32(n),
+                np.int32(m),np.int32(g),np.int32(self.capacity),np.float64(w.box),np.float64(total['time_ps']),
+                np.float64(end_ps),np.float64(output_at),np.float64(w.cfg['handoff_nm']),np.float64(fixed_h),
+                np.int32(events),self.result,traces[used_steps:] if trace else traces,np.int32(trace)))
+            out=cp.asnumpy(self.result)
+            total['reason']=int(out[0]);total['steps']+=int(out[1]);total['time_ps']=float(out[2])
+            total['attempts']+=int(out[3]);total['accepted']+=int(out[4]);total['buffer']+=int(out[5])
+            total['stage_cycles']=out[11:15].tolist()
+            total['gap']=float(out[6]);total['minimum_binding']=float(out[7]);total['protection_radius']=float(out[8])
+            if total['reason']==6:
+                i,j,slot=map(int,out[15:18])
+                # Dense neighbor discovery uses all SMs between packets. The
+                # incomplete sweep was rolled back and reuses its noise row.
+                self.neighbor_builder.rebuild(i,j,slot)
+                self.counters['list_rebuilds']+=1
+                continue
+            if total['reason']!=4:break
+            maximum=n*(n-1)//2
+            if self.capacity>=maximum:raise RuntimeError('Resident pair capacity exhausted')
+            self.allocate(min(maximum,self.capacity*2));self.counters['capacity_retries']+=1
+        # Materialize all accepted rigid poses in a separate, multi-block launch.
+        e.trial_nodes(((n*m+127)//128,),(128,),
+            (e.C,e.R,e.groups,e.nodes,w.xyz,w.xyz,np.int32(n),np.int32(m)))
+        e.current_energy.clear()
+        self.counters['packets']+=1;self.counters['sweeps']+=total['steps']
+        if trace:total['trace']=traces[:total['steps']+1]
+        return total
+
+    def advance(self, *, steps=64, end_ps=math.inf, output_at=math.inf, fixed_h=0., events=True):
+        if not 1<=steps<=256:raise ValueError('MC packet steps must be in [1, 256]')
+        if not self.layout():return dict(reason=0,steps=0,time_ps=self.w.t_ps,attempts=0,accepted=0,buffer=0)
+        g=self.engine.g
+        noise=self.w.rng.standard_normal((steps,g,6),dtype=cp.float64)
+        keys=self.w.rng.random_sample((steps,g),dtype=cp.float64)
+        uniform=self.w.rng.random_sample((steps,g),dtype=cp.float64)
+        return self.run_tape(noise,keys,uniform,end_ps=end_ps,output_at=output_at,fixed_h=fixed_h,events=events)

@@ -25,6 +25,11 @@ class DebyeHuckelInteraction:
     ``charge`` may be a constant effective node charge or a function receiving
     the simulation context.  The default screening assumes MgCl₂ and obtains
     concentration from ``context.environment[concentration_key]``.
+
+    ``excluded_pairs`` removes only the listed ``(node_a, node_b)`` pairs.
+    Unlike ``excluded_nodes_a/b``, it preserves repulsion between an attachment
+    node and every other node. Indices are zero-based and body-local. Call
+    ``initialize`` again after changing exclusions on an existing interaction.
     """
 
     body_a: str
@@ -47,6 +52,8 @@ class DebyeHuckelInteraction:
     excluded_nodes_a: Sequence[int] = field(default_factory=tuple)
     excluded_nodes_b: Sequence[int] = field(default_factory=tuple)
     name: str = "electrostatic_repulsion"
+    excluded_pairs: Sequence[Sequence[int]] | np.ndarray = field(default_factory=tuple)
+    _excluded_pair_keys: torch.Tensor | None = field(default=None, init=False, repr=False)
     _pairs: torch.Tensor | None = field(default=None, init=False, repr=False)
     _reference_a: torch.Tensor | None = field(default=None, init=False, repr=False)
     _reference_b: torch.Tensor | None = field(default=None, init=False, repr=False)
@@ -60,6 +67,28 @@ class DebyeHuckelInteraction:
             n_node = system.bodies[name].model.n_node
             if any(index < 0 or index >= n_node for index in indices):
                 raise IndexError(f"Debye-Huckel exclusion index is out of range for body {name!r}")
+        self._prepare_pair_exclusions(
+            system.bodies[self.body_a].model.n_node,
+            system.bodies[self.body_b].model.n_node,
+            system.bodies[self.body_a].model.X.device,
+        )
+        # Reinitialization must not retain a list built with old exclusions.
+        self._pairs = self._reference_a = self._reference_b = None
+        self._list_cutoff = None
+
+    def _prepare_pair_exclusions(self, n_a: int, n_b: int, device: torch.device) -> None:
+        pairs = np.asarray(self.excluded_pairs)
+        if pairs.shape == (0,):
+            pairs = np.empty((0, 2), dtype=np.int64)
+        if pairs.ndim != 2 or pairs.shape[1] != 2:
+            raise ValueError("excluded_pairs must have shape (N, 2)")
+        if not np.issubdtype(pairs.dtype, np.integer):
+            raise TypeError("excluded_pairs must contain integer node indices")
+        if np.any(pairs < 0) or np.any(pairs[:, 0] >= n_a) or np.any(pairs[:, 1] >= n_b):
+            raise IndexError("Debye-Huckel excluded pair index out of range")
+        pairs = pairs.astype(np.int64, copy=False)
+        keys = np.unique(pairs[:, 0] * n_b + pairs[:, 1])
+        self._excluded_pair_keys = torch.as_tensor(keys, device=device, dtype=torch.long)
 
     def _parameters(self, context: Any) -> tuple[float, float, float, float]:
         concentration = float(context.environment[self.concentration_key])
@@ -73,6 +102,9 @@ class DebyeHuckelInteraction:
         return eps0, debye_length, 1.0 / debye_length, effective_charge
 
     def _build_pairs(self, xa: torch.Tensor, xb: torch.Tensor, cutoff: float) -> torch.Tensor:
+        if self._excluded_pair_keys is None or self._excluded_pair_keys.device != xa.device:
+            self._prepare_pair_exclusions(xa.shape[0], xb.shape[0], xa.device)
+        excluded = self._excluded_pair_keys
         active_a = torch.ones(xa.shape[0], device=xa.device, dtype=torch.bool)
         active_b = torch.ones(xb.shape[0], device=xb.device, dtype=torch.bool)
         if len(self.excluded_nodes_a):
@@ -86,7 +118,16 @@ class DebyeHuckelInteraction:
                 ib = indices_b[b0:b0 + self.search_chunk_b]
                 nearby = torch.nonzero(torch.cdist(xa[ia], xb[ib]) <= cutoff, as_tuple=False)
                 if nearby.numel() > 0:
-                    chunks.append(torch.column_stack((ia[nearby[:, 0]], ib[nearby[:, 1]])))
+                    pairs = torch.column_stack((ia[nearby[:, 0]], ib[nearby[:, 1]]))
+                    if excluded.numel():
+                        keys = pairs[:, 0] * xb.shape[0] + pairs[:, 1]
+                        positions = torch.searchsorted(excluded, keys)
+                        keep = (positions == excluded.numel()) | (
+                            excluded[positions.clamp_max(excluded.numel() - 1)] != keys
+                        )
+                        pairs = pairs[keep]
+                    if pairs.numel():
+                        chunks.append(pairs)
         return torch.cat(chunks) if chunks else torch.empty((0, 2), device=xa.device, dtype=torch.long)
 
     def compute(self, system: Any, context: Any, diagnostics: bool = False) -> InteractionResult:
