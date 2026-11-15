@@ -47,6 +47,20 @@ available via `.[assembly-cuda12]` or `.[assembly-cuda13]`; normal assembly
 imports need only NumPy/Torch. Arbitrary user functions use the Torch evaluation
 path and do not automatically acquire fused CUDA-packet performance.
 
+### Optional nonlinear internal forces
+
+`Simulation(..., internal_force_model={"body_id": provider})` replaces only
+selected bodies' internal constitutive forces. The default remains `-Kq`.
+`PySNUPIFixedPairInternalForce` optionally assembles actual nonlinear FE forces
+and projects them into the unchanged modal basis, with batched evaluation for
+bodies sharing a provider. It retains the supplied mobility/noise model and a
+fixed intrabody ES-pair domain; it does not introduce a learned force model or
+online contact search. Missing nonlinear energy diagnostics are omitted.
+Install the matching optional `.[nonlinear-cuda12]` or `.[nonlinear-cuda13]`
+dependencies and provide PySNUPI separately. See
+[nonlinear internal forces](docs/nonlinear_internal_forces.md) for the API,
+checkpoint identity, diagnostic energy coverage and validation limits.
+
 ### Safe live trajectories
 
 Assembly output separates lossless frame recording from viewer publication.

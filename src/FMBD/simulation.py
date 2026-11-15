@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -11,6 +12,8 @@ from FMBD.core.forces import GeneralizedForce, NodalWrench
 from FMBD.core.projection import project_nodal_wrench
 from FMBD.core.projection import project_nodal_wrenches_batch
 from FMBD.core.batching import grouped_bodies
+from FMBD.core.batching import BodyBatch
+from FMBD.constitutive.base import InternalForceModel, validate_batch_result
 import torch
 
 
@@ -23,6 +26,22 @@ class StepResult:
     integrator_diagnostics: dict[str, dict[str, Any]]
 
 
+def _constitutive_model_signature(model):
+    """Cheap cache key for mutable Torch geometry; never copy device values."""
+    tensors = []
+    for name in ('phi', 'X', 'Q0', 'phi_pos', 'phi_rot'):
+        value = getattr(model, name)
+        try:
+            version = value._version
+        except RuntimeError:
+            # Inference tensors cannot expose mutation counters. Their providers
+            # must validate actual content each time instead of trusting ids.
+            return None
+        tensors.append((id(value), version, tuple(value.shape), value.device,
+                        value.dtype, value.requires_grad))
+    return (model.n_node, model.n_mode, model.n_respod_mode, tuple(tensors))
+
+
 @dataclass
 class Simulation:
     system: Any
@@ -30,17 +49,56 @@ class Simulation:
     integrator: Any
     observers: list[Any] | tuple[Any, ...] = ()
     output_dir: str | Path | None = None
+    internal_force_model: Mapping[str, InternalForceModel] | None = field(default=None, kw_only=True)
     _initialized: bool = False
     last_completed_step: int | None = None
 
     def __post_init__(self) -> None:
         """Attach the framework-default output log when an output directory is given."""
         self.observers = list(self.observers)
+        self.internal_force_model = dict(self.internal_force_model or {})
+        self._internal_force_plan = None
+        self._constitutive_groups()
         if self.output_dir is None:
             return
         from FMBD.observer.log import SimulationLogWriter
         if not any(isinstance(observer, SimulationLogWriter) for observer in self.observers):
             self.observers.append(SimulationLogWriter(Path(self.output_dir) / "simulation.log"))
+
+    def _constitutive_groups(self):
+        """Validate changed registrations and group only identical model/provider pairs."""
+        models = self.internal_force_model
+        if not models:
+            return ()
+        unknown = set(models).difference(self.system.bodies)
+        if unknown:
+            raise ValueError(f"Internal force model registered for unknown bodies: {sorted(unknown)}")
+        model_signatures = {}
+        for name, body in self.system.bodies.items():
+            if name in models and id(body.model) not in model_signatures:
+                model_signatures[id(body.model)] = _constitutive_model_signature(body.model)
+        cacheable = all(value is not None for value in model_signatures.values())
+        signature = tuple((name, id(body), id(body.model), id(models.get(name)),
+                           model_signatures.get(id(body.model)) if name in models else None)
+                          for name, body in self.system.bodies.items())
+        if cacheable and self._internal_force_plan is not None and self._internal_force_plan[0] == signature:
+            return self._internal_force_plan[1]
+        groups = {}
+        validated = set()
+        for name, body in self.system.bodies.items():
+            if name not in models:
+                continue
+            provider = models[name]
+            if not callable(getattr(provider, 'validate_model', None)) or not callable(getattr(provider, 'force_batch', None)):
+                raise TypeError('Internal force models require validate_model() and force_batch()')
+            key = (id(provider), id(body.model))
+            if key not in validated:
+                provider.validate_model(body.model)
+                validated.add(key)
+            groups.setdefault(key, (provider, []))[1].append((name, body))
+        result = tuple((provider, BodyBatch(entries)) for provider, entries in groups.values())
+        self._internal_force_plan = (signature, result) if cacheable else None
+        return result
 
     def initialize(self) -> None:
         from FMBD.observer.trajectory import DCDTrajectoryWriter
@@ -51,6 +109,7 @@ class Simulation:
             for observer in self.observers:
                 if isinstance(observer, SimulationLogWriter):
                     observer.every = trajectory.every
+        self._constitutive_groups()
         self.system.reconstruct_all()
         context0 = self.protocol.context(self.last_completed_step or 0)
         for interaction in self.system.interactions:
@@ -61,6 +120,7 @@ class Simulation:
 
     def evaluate_forces(self, context, diagnostics: bool = False) -> tuple[dict[str, GeneralizedForce], dict[str, Any], dict[str, dict[str, Any]]]:
         energies: dict[str, Any] = {}
+        constitutive_groups = self._constitutive_groups()
         batching=getattr(self.system,'batch_bodies',False) and len(self.system.bodies)>1
         if batching:
             nodal,forces={},{}
@@ -68,7 +128,20 @@ class Simulation:
             for group in groups:
                 model=group.bodies[0].model
                 q=group.state('q')
-                modal=-group.apply('K',q)
+                linear_entries = ([(name, body) for name, body in zip(group.names, group.bodies)
+                                   if name not in self.internal_force_model]
+                                  if self.internal_force_model else None)
+                if linear_entries is None or len(linear_entries) == len(group.bodies):
+                    modal = -group.apply('K', q)
+                else:
+                    modal = torch.zeros_like(q)
+                    if linear_entries:
+                        linear_group = BodyBatch(linear_entries)
+                        linear_modal = -linear_group.apply('K', linear_group.state('q'))
+                        linear_indices = {name: i for i, name in enumerate(linear_group.names)}
+                        for i, name in enumerate(group.names):
+                            if name in linear_indices:
+                                modal[i] = linear_modal[linear_indices[name]]
                 nf=model.X.new_zeros((len(group.bodies),model.n_node,3))
                 nm=torch.zeros_like(nf)
                 ft=model.X.new_zeros((len(group.bodies),3))
@@ -77,16 +150,31 @@ class Simulation:
                 for i,name in enumerate(group.names):
                     nodal[name]=NodalWrench(nf[i],nm[i])
                     forces[name]=GeneralizedForce(ft[i],fr[i],modal[i])
-                    if diagnostics:
+                    if diagnostics and name not in self.internal_force_model:
                         energies[f'body.{name}.strain']=strain[i]
         else:
             nodal = {name: NodalWrench.zeros(body.model.n_node, device=body.model.X.device, dtype=body.model.X.dtype) for name, body in self.system.bodies.items()}
             forces = {name: GeneralizedForce.zeros(body.model.n_mode, device=body.model.X.device, dtype=body.model.X.dtype) for name, body in self.system.bodies.items()}
             for name, body in self.system.bodies.items():
+                if name in self.internal_force_model:
+                    continue
                 restoring_force, strain_energy = linear_reduced_force_and_energy(body, diagnostics=diagnostics)
                 forces[name].modal.add_(restoring_force)
                 if strain_energy is not None:
                     energies[f"body.{name}.strain"] = strain_energy
+        for provider, group in constitutive_groups:
+            q = group.state('q')
+            displacement = torch.stack([body.reconstruction.U for body in group.bodies])
+            positions = torch.stack([body.reconstruction.y for body in group.bodies])
+            kwargs = dict(displacement=displacement, positions=positions)
+            restoring = validate_batch_result(provider.force_batch(q, **kwargs), q)
+            for i, name in enumerate(group.names):
+                forces[name].modal.add_(restoring[i])
+            energy_fn = getattr(provider, 'energy_batch', None)
+            if diagnostics and callable(energy_fn):
+                values = validate_batch_result(energy_fn(q, **kwargs), q, energy=True)
+                for i, name in enumerate(group.names):
+                    energies[f'body.{name}.strain'] = values[i]
         interaction_diagnostics: dict[str, dict[str, Any]] = {}
         from FMBD.interaction.single_strand import SingleStrandBeamInteraction
         from FMBD.interaction.tether import SingleStrandTetherInteraction

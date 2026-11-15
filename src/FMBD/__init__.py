@@ -30,6 +30,7 @@ from .observer import (
 )
 from .protocol import PiecewiseProtocol, SimulationContext
 from .simulation import Simulation, StepResult
+from .constitutive import InternalForceModel
 
 __all__ = [
     "BatchedBindingInteraction",
@@ -51,12 +52,14 @@ __all__ = [
     "InterBodyBond",
     "Interaction",
     "InteractionResult",
+    "InternalForceModel",
     "MorsePairInteraction",
     "NodalWrench",
     "Observer",
     "OverdampedFMBDIntegrator",
     "PDBTopologyWriter",
     "PiecewiseProtocol",
+    "PySNUPIFixedPairInternalForce",
     "ReconstructedBody",
     "Simulation",
     "SimulationContext",
@@ -66,3 +69,10 @@ __all__ = [
     "project_nodal_wrench",
     "reconstruct",
 ]
+
+
+def __getattr__(name):
+    if name == "PySNUPIFixedPairInternalForce":
+        from .constitutive import PySNUPIFixedPairInternalForce
+        return PySNUPIFixedPairInternalForce
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -17,6 +17,51 @@ def _convert(value, device=None, dtype=None):
     return value
 
 
+def _constitutive_configuration(simulation, *, include_state=False):
+    """Return a portable identity and preserve shared provider state only once."""
+    from FMBD.constitutive.base import restart_signature
+    simulation._constitutive_groups()
+    registration = simulation.internal_force_model
+    providers, body_providers, seen = [], [], {}
+    for name, body in simulation.system.bodies.items():
+        if name not in registration:
+            continue
+        provider = registration[name]
+        key = id(provider)
+        if key not in seen:
+            state_getter = getattr(provider, 'state_dict', None)
+            state_loader = getattr(provider, 'load_state_dict', None)
+            if callable(state_getter) != callable(state_loader):
+                raise ValueError('Internal force state_dict/load_state_dict hooks must be supplied together')
+            record = dict(type=f'{type(provider).__module__}.{type(provider).__qualname__}',
+                          signature=restart_signature(provider), has_state=callable(state_getter))
+            if include_state and record['has_state']:
+                record['state'] = _convert(state_getter())
+            seen[key] = len(providers)
+            providers.append(record)
+        body_providers.append((name, seen[key]))
+    return dict(body_providers=body_providers, providers=providers)
+
+
+def _constitutive_identity(configuration):
+    return dict(body_providers=configuration['body_providers'],
+                providers=[{key: value for key, value in provider.items() if key != 'state'}
+                           for provider in configuration['providers']])
+
+
+def _restore_constitutive_state(simulation, configuration):
+    restored = set()
+    for name, index in configuration['body_providers']:
+        if index in restored:
+            continue
+        record = configuration['providers'][index]
+        if record['has_state']:
+            tensor = simulation.system.bodies[name].model.X
+            simulation.internal_force_model[name].load_state_dict(
+                _convert(record['state'], tensor.device, tensor.dtype))
+        restored.add(index)
+
+
 def save_restart(simulation, path):
     """Save state, RNG, solver options and persistent interaction references.
 
@@ -26,6 +71,7 @@ def save_restart(simulation, path):
     reference_fields = ('_frames', '_frame_a', '_frame_b', '_references',
                         '_rotation_a0', '_rotation_b0', '_axis')
     data = dict(schema='fmbd.restart', version=1,
+        internal_force_model=_constitutive_configuration(simulation, include_state=True),
         completed_steps=simulation.last_completed_step or 0,
         dt=simulation.integrator.dt, options=asdict(simulation.integrator.options),
         bodies={name: dict(model_name=body.model.name, n_node=body.model.n_node,
@@ -60,6 +106,9 @@ def load_restart(simulation, path):
         raise ValueError('Restart body names/order differ')
     if len(data['interactions'])!=len(simulation.system.interactions):
         raise ValueError('Restart interaction count differs')
+    constitutive = data.get('internal_force_model', dict(body_providers=[], providers=[]))
+    if _constitutive_identity(constitutive) != _constitutive_configuration(simulation):
+        raise ValueError('Restart internal force model registration/signature differs')
     for name,body in simulation.system.bodies.items():
         saved=data['bodies'][name]
         if (saved['model_name'],saved['n_node'],saved['n_mode'],saved['n_respod_mode'])!=(body.model.name,body.model.n_node,body.model.n_mode,body.model.n_respod_mode):
@@ -76,6 +125,7 @@ def load_restart(simulation, path):
         body.dynamics=type(body.dynamics)(**saved['dynamics'])
     simulation.last_completed_step=data['completed_steps']
     simulation.initialize()
+    _restore_constitutive_state(simulation, constitutive)
     first=next(iter(simulation.system.bodies.values())).model.X
     for item,saved in zip(simulation.system.interactions,data['interactions']):
         tensor=simulation.system.bodies[getattr(item,'body_a',next(iter(simulation.system.bodies)))].model.X
