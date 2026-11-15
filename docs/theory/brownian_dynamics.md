@@ -185,7 +185,7 @@ configuration-dependent drift가 필요하다. 그 효과는 현재 고정 모�
 
 ## 4. 내부 모드의 overdamped 식
 
-축소 좌표를 $\mathbf q$, 모드 강성을 $\mathbf K$, 모드 저항을
+기본 선형 구성 모델에서 축소 좌표를 $\mathbf q$, 모드 강성을 $\mathbf K$, 모드 저항을
 $\boldsymbol\Gamma$라고 하면
 
 $$
@@ -210,6 +210,24 @@ $$
 $\tfrac12\mathbf q^T\mathbf K\mathbf q
 -\mathbf q^T\mathbf f_q^{\mathrm{pre}}$이다. 기본 strain 로그는
 이 선형 보정항을 포함하지 않은 이차 에너지를 기록한다.
+
+### 선택적 비선형 FE 내부력과 적분법 선택
+
+`Simulation(..., internal_force_model={"body_id": provider})`를 사용하면 등록한
+몸체의 $-\mathbf K\mathbf q$만 provider가 반환하는 내부 복원력
+$\mathbf f_q^{\mathrm{internal}}(\mathbf q)$로 교체한다. 미등록 몸체는 기본 선형
+구성 모델을 유지한다. 선택적 `PySNUPIFixedPairInternalForce`는 현재 변형에서
+비선형 FE 힘을 조립하고 기존 모드 공간에 투영한다. 현재 FE 경로는
+`internal_scheme="nma"`와 residual POD가 없는 모델을 사용하며, 내부 이동도와
+잡음 인자 $\boldsymbol\mu_q,\mathbf B_q$는 기존 값을 유지한다.
+
+시간 적분법은 별도로 `IntegratorOptions(scheme="euler_brownian")` 또는
+`scheme="midpoint_brownian"`으로 선택한다. 비선형 투영은 새로운 시간 적분법이나
+별도의 `scheme` 값이 아니다. `Simulation`을 통한 midpoint 실행은 중간 형상에서도
+등록한 provider의 힘을 다시 평가하고, Euler는 현재 형상의 힘으로 갱신한다.
+실제 FE adapter는 일치하는 내부 에너지를 제공하지 않으므로, 위의 이차 에너지를
+비선형 strain energy로 기록하지 않는다. 고정 정전기 페어, 회전 pullback,
+선택적 의존성과 재시작 조건은 [비선형 내부력 안내](../nonlinear_internal_forces.md)를 참고한다.
 
 현재 실행은 강체와 내부 모드의 유체역학적 교차 블록을 사용하지 않는다.
 두 채널은 각자의 노이즈를 가지며, 상호작용과 형상 재구성으로 결합된다.
@@ -354,6 +372,7 @@ midpoint 예측과 최종 단계에서는 $\sqrt{\rho_j}$ 및 그에 대응하�
 | 노이즈 기반 $\mathbf w$와 캐시 | [`BodyModel.rigid_thermal_drift`](../../src/FMBD/core/body.py) |
 | Euler / midpoint 및 Brownian 선택 | [`dynamics/overdamped.py`](../../src/FMBD/dynamics/overdamped.py) |
 | 바디별 마스크와 배치 갱신 | [`dynamics/_batched.py`](../../src/FMBD/dynamics/_batched.py) |
+| 몸체별 내부 구성 모델과 비선형 FE 투영 | [`Simulation.evaluate_forces`](../../src/FMBD/simulation.py), [비선형 내부력 안내](../nonlinear_internal_forces.md) |
 | 회전 지수맵 | [`math/so3.py`](../../src/FMBD/math/so3.py) |
 | 재시작과 출력 | [재시작 문서](../restart.md), [`Simulation`](../../src/FMBD/simulation.py) |
 

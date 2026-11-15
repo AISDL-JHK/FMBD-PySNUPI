@@ -1,9 +1,9 @@
 # FMBD-SNUPI 빠른 시작 안내
 
 `FMBD-SNUPI`는 PySNUPI가 미리 계산한 reduced-order body 데이터를 받아
-유연한 다물체 Brownian dynamics를 수행하는 독립 runtime입니다. PySNUPI는 MOR
-artifact를 만드는 전처리기로만 사용하고, runtime script는 `FMBD`만
-import합니다.
+유연한 다물체 Brownian dynamics를 수행하는 독립 runtime입니다. 기본 선형
+runtime은 PySNUPI를 MOR artifact 전처리기로만 사용합니다. 선택적 비선형 FE
+내부력은 실행 중에도 PySNUPI와 CuPy를 사용하며, 아래 6절에서 선택합니다.
 
 배포 패키지 이름은 `FMBD-SNUPI`이고 Python import namespace는 `FMBD`입니다.
 
@@ -284,6 +284,48 @@ integrator = OverdampedFMBDIntegrator(
 `IntegratorOptions(scheme="euler_brownian")`을 사용합니다. midpoint는
 `Simulation`을 통해 실행하면 중간 형상 재구성과 force 재평가가 자동으로
 수행됩니다.
+
+### 선형 ROM / 비선형 FE 투영 내부력 선택
+
+시간 적분 방식(`scheme`)과 내부 힘 모델은 별도로 선택합니다.
+
+| 내부 힘 | 설정 | 시간 적분 |
+| --- | --- | --- |
+| 기본 선형 ROM `-Kq` | `internal_force_model` 생략 | Euler / midpoint |
+| 비선형 FE 힘 조립 후 모드 투영 | 몸체별 `PySNUPIFixedPairInternalForce` 등록 | Euler / midpoint |
+
+이미 구성한 `system`의 NMA-only 몸체 `a`, `b`에 같은 FE 모델을 적용하는 예입니다.
+
+```python
+from FMBD import PySNUPIFixedPairInternalForce
+
+law = PySNUPIFixedPairInternalForce(
+    "FMBD_data.pkl", "static_state.pysnupi.h5", device=0,
+)
+integrator = OverdampedFMBDIntegrator(
+    dt=5.0,
+    options=IntegratorOptions(
+        scheme="midpoint_brownian",  # 또는 "euler_brownian"
+        internal_scheme="nma",
+    ),
+)
+simulation = Simulation(
+    system, protocol, integrator,
+    internal_force_model={"a": law, "b": law},
+)
+```
+
+등록한 몸체는 기존 `-Kq`를 비선형 투영 힘으로 **교체**하며 중복해서 더하지
+않습니다. 같은 provider를 공유하는 몸체는 배치 평가합니다. midpoint는 중간
+형상에서도 비선형 힘을 다시 평가합니다. 이때 `internal_scheme="nma"`는
+평균힘·resPOD-OU 보정을 추가하지 않는다는 뜻이며 선형 힘을 강제하지 않습니다.
+
+현재 FE provider는 CUDA float64와 동일한 reference·기저를 가진 NMA-only
+모델을 요구합니다. residual POD가 들어 있는 export는 명시적으로 제거해야 하며,
+위 옵션만으로 제거되지 않습니다. 정전기 페어 목록은 초기화 때 고정하고 각
+페어의 현재 거리로 힘을 평가합니다. 기존 모드 기저·이동도·잡음은 유지합니다.
+설치 extra, 모델 준비, 에너지 진단과 재시작의 제한은
+[비선형 내부력 가이드](nonlinear_internal_forces.md)를 참고하세요.
 
 ## 7. 예제 실행
 

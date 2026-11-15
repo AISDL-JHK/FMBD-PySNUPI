@@ -29,6 +29,14 @@ class IntegratorOptions:
     associated with the fixed body-frame noise tensor and arbitrary origin;
     midpoint force evaluation alone does not generate that drift. The former
     first-order force update remains available as ``euler_brownian``.
+
+    ``scheme`` selects time integration, not the internal constitutive law.
+    Register nonlinear projected forces through
+    ``Simulation(..., internal_force_model={body_id: provider})``; both time
+    schemes evaluate that law, including the midpoint trial configuration.
+    The optional PySNUPI FE provider uses ``internal_scheme="nma"`` and an
+    NMA-only body model. This setting adds no mean-force or residual-OU term;
+    it does not restore ``-Kq`` for bodies with a registered provider.
     """
 
     max_translation_step: float | None = None

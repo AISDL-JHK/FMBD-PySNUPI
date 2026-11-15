@@ -237,7 +237,7 @@ E_{\mathrm{el}}=\frac12\mathbf q^{\mathsf T}\mathbf K\mathbf q,
 \mathbf g_{\mathrm{el}}=-\mathbf K\mathbf q.
 $$
 
-`Simulation.evaluate_forces(...)`는 이 복원력을 먼저 더하고 노드 힘의 투영 및 interaction이 직접 제공한 일반화 힘을 누적한다. 모드 총힘은
+기본 선형 구성에서 `Simulation.evaluate_forces(...)`는 이 복원력을 먼저 더하고 노드 힘의 투영 및 interaction이 직접 제공한 일반화 힘을 누적한다. 모드 총힘은
 
 $$
 \mathbf g_q
@@ -258,7 +258,26 @@ E_{\mathrm{shift}}(\mathbf q)
 -\mathbf r_{\mathrm{pre}}^{\mathsf T}\mathbf q.
 $$
 
-무하중에서 $\mathbf K$가 양의 정부호이면 평형 평균은 $\mathbf K^{-1}\mathbf r_{\mathrm{pre}}$로 이동한다. $\mathbf r_{\mathrm{pre}}$는 상수 평균힘 보정이며, 변형에 따라 강성을 다시 조립하는 비선형 구성 법칙은 아니다. 현재 `body.<name>.strain` 진단값은 순수한 $\tfrac12\mathbf q^{\mathsf T}\mathbf K\mathbf q$만 기록하므로, 위 평균힘 포텐셜을 포함한 전체 에너지로 해석해서는 안 된다.
+무하중에서 $\mathbf K$가 양의 정부호이면 평형 평균은 $\mathbf K^{-1}\mathbf r_{\mathrm{pre}}$로 이동한다. $\mathbf r_{\mathrm{pre}}$는 상수 평균힘 보정이며, 변형에 따라 강성을 다시 조립하는 비선형 구성 법칙은 아니다. 기본 선형 모델의 `body.<name>.strain` 진단값은 순수한 $\tfrac12\mathbf q^{\mathsf T}\mathbf K\mathbf q$만 기록하므로, 위 평균힘 포텐셜을 포함한 전체 에너지로 해석해서는 안 된다.
+
+### 5.1 선택적 비선형 FE 조립·투영
+
+`Simulation(..., internal_force_model={"body_id": provider})`는 등록한 몸체에서
+위의 $-\mathbf K\mathbf q$를 provider의 전체 내부 복원력으로 교체한다. 기본
+선형 힘을 추가로 더하지 않는다. `PySNUPIFixedPairInternalForce`는 현재의
+$\mathbf u=\boldsymbol\Phi\mathbf q$로 FE 형상을 복원하고 비선형 beam/ss 힘과
+고정된 intrabody 정전기 페어의 힘을 조립한다. 내부 FE 모멘트에는 회전
+Jacobian pullback을 적용해 기존 모드 좌표에 켤레인 힘을 얻는다. 이 처리는
+외부 `Interaction`의 `project_nodal_wrench(...)` 투영을 교체하지 않는다.
+
+시간 적분은 여전히 축소 좌표에서 수행한다. `scheme="euler_brownian"`과
+`"midpoint_brownian"`은 시간 적분법이고, 비선형 내부력 등록은 별도의 구성
+모델 선택이다. 현재 FE 경로는 `internal_scheme="nma"` 및 residual POD가 없는
+모델을 사용한다. 모드 기저와 기준 형상의 이동도·잡음은 고정되며, 매 단계 전체
+FE 자유도를 적분하거나 형상 의존 유체역학을 다시 조립하지 않는다.
+실제 FE adapter는 일치하는 내부 에너지를 제공하지 않으므로, 선형 이차 에너지를
+비선형 strain energy로 대체 기록하지 않는다. API와 고정 페어·재시작 조건은
+[선택적 비선형 내부력](../nonlinear_internal_forces.md)에 정리되어 있다.
 
 ## 6. 기준 형상에서의 유체역학 축소
 
@@ -357,7 +376,7 @@ $$
 
 ## 7. artifact와 모델의 적용 범위
 
-표준 전처리 경로는 PySNUPI의 `from_nma(...)` → `build_fmbd_input(...)` → `save_fmbd_input(...)`이다. FMBD는 생성된 `snupy.mor_fmbd_input` 형식의 `FMBD_data.pkl`을 `BodyModel.from_fmbd_data(...)`로 읽으며 runtime에서 PySNUPI를 import하지 않는다. 이후 `BodyModel.save(...)`와 `load(...)`로 FMBD 자체의 versioned `fmbd.body_rom` 형식을 사용할 수 있다.
+표준 전처리 경로는 PySNUPI의 `from_nma(...)` → `build_fmbd_input(...)` → `save_fmbd_input(...)`이다. FMBD는 생성된 `snupy.mor_fmbd_input` 형식의 `FMBD_data.pkl`을 `BodyModel.from_fmbd_data(...)`로 읽으며, 기본 선형 runtime은 PySNUPI를 import하지 않는다. 선택적 `PySNUPIFixedPairInternalForce`를 구성할 때는 PySNUPI·CuPy·SciPy와 대응하는 static reference가 필요하다. 이후 `BodyModel.save(...)`와 `load(...)`로 FMBD 자체의 versioned `fmbd.body_rom` 형식을 사용할 수 있다.
 
 `from_legacy_mor_data(...)`는 기존 데이터용 호환 경로이다. 기본적으로 선두 여섯 모드의 강성이 강체 모드에 해당하는 작은 값인지 확인한 뒤 제거하며, 표준 export의 명시적인 강체 모드 분리와 같은 절차라고 가정해서는 안 된다.
 
@@ -365,11 +384,12 @@ $$
 | --- | --- | --- |
 | 내부 모드 수 $m$ | 선택된 변형 공간 | 기저 밖의 국소 변형은 직접 표현하지 못함 |
 | 고정 선형 강성 $\mathbf K$ | 기준 평형 주변의 복원력 | 큰 내부 변형의 강성 변화와 비선형 모드 결합은 포함하지 않음 |
+| 선택적 비선형 FE 조립·투영 | 현재 변형의 비선형 내부 복원력 | 고정 모드 기저·정전기 페어 영역·기준 이동도 유지, 전체 FE 자유도 적분은 아님 |
 | 유한 전체 회전 $\mathbf R$ | 큰 전역 회전 | 내부 선형 탄성의 정확도를 확장하지는 않음 |
 | resPOD-OU | export 자료로 보정한 생략 자유도의 변동 | 상호작용 하중에 대한 residual 역학을 자동으로 풀지 않음 |
 | 기준 형상의 유체역학 | 물체 내부의 기준 RPY 효과와 강체 병진–회전 결합 | 형상 의존 재계산, 강체–모드 결합, 물체 사이 HI는 생략 |
 
-전체 beam 모델에서 얻은 모드를 사용한다는 사실이 FMBD에서 매 단계 전체 비선형 beam 방정식을 푼다는 뜻은 아니다. 모드 수에 따른 수렴과 선형 구성 관계의 오차를 각각 판단해야 한다. 또한 단일 물체의 전처리에 포함된 정전기 등의 강성 기여는 이미 $\mathbf K$에 들어 있을 수 있으므로, 동일한 내부 기여를 runtime interaction으로 다시 넣을 때는 중복 계산 여부를 확인해야 한다.
+전체 beam 모델에서 얻은 모드를 사용한다는 사실만으로 기본 선형 구성 관계가 비선형이 되지는 않는다. 선택적 FE provider는 비선형 힘을 조립하지만, 시간 적분은 여전히 선택된 모드 좌표에서 수행한다. 모드 수에 따른 수렴과 구성 관계의 오차를 각각 판단해야 한다. 또한 단일 물체의 전처리에 포함된 정전기 등의 강성 기여는 이미 $\mathbf K$에 들어 있을 수 있으므로, 동일한 내부 기여를 runtime interaction으로 다시 넣을 때는 중복 계산 여부를 확인해야 한다. FE provider가 내부 정전기 힘을 포함할 때도 같은 내부 기여를 별도의 interaction으로 다시 넣지 않는다.
 
 ## 구현 연결
 
@@ -379,6 +399,7 @@ $$
 | 형상과 방향 복원 | [core/reconstruction.py](../../src/FMBD/core/reconstruction.py) |
 | 노드 wrench 투영 | [core/projection.py](../../src/FMBD/core/projection.py) |
 | 선형 복원력·에너지 | [core/elasticity.py](../../src/FMBD/core/elasticity.py) |
+| 선택적 비선형 FE 내부력 | [constitutive/pysnupi.py](../../src/FMBD/constitutive/pysnupi.py), [사용 안내](../nonlinear_internal_forces.md) |
 | 힘의 조립 | [simulation.py](../../src/FMBD/simulation.py) |
 | PySNUPI 모드 선택 | [rom/modal.py](https://github.com/AISDL-JHK/PySNUPI/blob/main/pysnupi/rom/modal.py) |
 | PySNUPI 유체역학 투영 | [rom/hydrodynamics.py](https://github.com/AISDL-JHK/PySNUPI/blob/main/pysnupi/rom/hydrodynamics.py) |
