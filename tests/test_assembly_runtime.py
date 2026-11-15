@@ -380,3 +380,20 @@ def test_mid_macro_failure_does_not_overwrite_valid_checkpoint(tmp_path):
     assert summary["reason"] == "error" and summary["checkpoint_preserved"]
     with pytest.raises(RuntimeError, match="incomplete failed step"):
         simulation.save_restart(tmp_path/"invalid.pt")
+
+
+def test_restart_can_change_only_the_viewer_publication_policy(tmp_path):
+    original = _mc_simulation()
+    original.step()
+    path = tmp_path/"restart.pt"
+    original.save_restart(path)
+    resumed = AssemblySimulation(_system({"a": 0.0, "b": 20.0}, brownian=True),
+        options=_options(dcd_publish_min_interval_s=600.0, dcd_copy_budget_fraction=0.01))
+    resumed.load_restart(path)
+    original.step()
+    resumed.step()
+    assert resumed.time_ps == original.time_ps
+    for name in original.system.bodies:
+        for field in ("q", "R", "c"):
+            torch.testing.assert_close(getattr(resumed.system.bodies[name].state, field),
+                getattr(original.system.bodies[name].state, field), rtol=0, atol=0)

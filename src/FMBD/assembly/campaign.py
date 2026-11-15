@@ -23,6 +23,7 @@ _DEFAULT_CONFIG = dict(
     target_concentration_nM=5., handoff_nm=3., post_dock_relax_ns=200.,
     mc_output_us=10., wall_limit_s=None, end_us=100000.,
     dcd_publish_wall_s=5., publish_wall_s=5., checkpoint_wall_s=30.,
+    dcd_publish_min_interval_s=60., dcd_copy_budget_fraction=.05,
     routing_backend='gpu_batched_cached_shape',
     mc_backend='gpu_resident_cluster_packets', mc_packet_steps=64,
     mc_rng_layout='packet_normal_keys_uniform_v1',
@@ -35,6 +36,7 @@ _DEFAULT_CONFIG = dict(
 _RESTART_OVERRIDES = frozenset((
     'end_us', 'wall_limit_s', 'device', 'dcd_publish_wall_s',
     'publish_wall_s', 'checkpoint_wall_s', 'mc_output_us',
+    'dcd_publish_min_interval_s', 'dcd_copy_budget_fraction',
 ))
 
 
@@ -139,11 +141,15 @@ def _validate_config(config):
         raise ValueError('seed and device must be nonnegative')
     if not 1 <= config['mc_packet_steps'] <= 256:
         raise ValueError('mc_packet_steps must be in [1, 256]')
-    for key in ('box_nm', 'mc_output_us', 'dcd_publish_wall_s', 'publish_wall_s', 'checkpoint_wall_s'):
+    for key in ('box_nm', 'mc_output_us', 'dcd_publish_wall_s', 'publish_wall_s', 'checkpoint_wall_s', 'dcd_publish_min_interval_s'):
         value = float(config[key])
         if not math.isfinite(value) or value <= 0.:
             raise ValueError(f'{key} must be finite and positive')
         config[key] = value
+    budget=float(config['dcd_copy_budget_fraction'])
+    if not math.isfinite(budget) or not 0.<budget<1.:
+        raise ValueError('dcd_copy_budget_fraction must be between zero and one')
+    config['dcd_copy_budget_fraction']=budget
     if not math.isfinite(float(config['handoff_nm'])) or not 0. < float(config['handoff_nm']) <= 5.:
         raise ValueError('handoff_nm must be in (0, 5] for the optimized preset')
     if not math.isfinite(float(config['post_dock_relax_ns'])) or float(config['post_dock_relax_ns']) < 0.:
@@ -335,6 +341,8 @@ class CampaignAssemblySimulation:
 
     def close(self):
         """Close output handles without stopping any external process or advancing."""
+        publisher=getattr(self._world,'_dcd_publisher',None)
+        if publisher is not None:publisher.wait()
         for name in ('frames', 'events', 'log'):
             handle = getattr(self._world, name, None)
             if handle is not None and not handle.closed:

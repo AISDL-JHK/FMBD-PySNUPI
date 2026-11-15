@@ -344,3 +344,88 @@ def test_successful_interval_commits_before_checkpoint(tmp_path):
     assert summary['state_consistent'] is True
     assert summary['checkpoint_preserved'] is False
     assert summary['last_checkpoint_time_us'] == 1.e-5
+
+
+
+def _offline_wrapper_path():
+    path = Path(__file__).resolve().parents[2] / 'ASSEMBLY_SIMULATIONS' / 'hybrid_assembly_draft_[20261109_223228]' / 'run_with_async_dcd.py'
+    if not path.is_file():
+        pytest.skip('offline research continuation wrapper is outside the installed package')
+    return path
+
+
+def test_offline_async_wrapper_import_and_help_do_not_bootstrap_gpu(monkeypatch,capsys):
+    original_import=builtins.__import__
+    def no_gpu_import(name,*args,**kwargs):
+        if name.split('.')[0] in ('FMBD','torch','cupy','run_with_timings'):
+            raise AssertionError('GPU/runtime import during offline wrapper inspection: '+name)
+        return original_import(name,*args,**kwargs)
+    spec=importlib.util.spec_from_file_location('offline_async_dcd_inspection',_offline_wrapper_path())
+    module=importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(builtins,'__import__',no_gpu_import)
+    spec.loader.exec_module(module)
+    assert module.main(['--help']) == 0
+    assert '--dcd-publish-min-seconds' in capsys.readouterr().out
+
+
+def test_offline_async_wrapper_preserves_frames_and_original_physics_methods(tmp_path):
+    spec=importlib.util.spec_from_file_location('offline_async_dcd_policy_test',_offline_wrapper_path())
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    class Writer:
+        def __init__(self): self.frame_count,self.publications=0,0
+        def append(self,coordinates): self.frame_count+=1
+        def publish(self,destination=None): self.publications+=1;return True
+    class Publisher:
+        def __init__(self,writer,**kwargs):
+            self.writer,self.requests,self.finishes=writer,0,0
+            self.options=kwargs
+        @property
+        def status(self): return dict(running=False,scheduled=self.requests,published=self.finishes)
+        def request(self): self.requests+=1;return True
+        def wait(self): pass
+        def finish(self,destination=None): self.finishes+=1;return self.writer.publish(destination)
+    class Base:
+        def __init__(self,cfg,out,initial=None,checkpoint=None):
+            self.cfg,self.out,self.t_ps=dict(cfg),Path(out),17.
+            self.dcd=Writer()
+            self.snapshot('initial')
+            self.save_checkpoint()
+        def snapshot(self,phase):
+            self.dcd.append(phase)
+            self.dcd.publish()
+            (self.out/'progress.json').write_text(json.dumps(dict(time_ps=self.t_ps,phase=phase)))
+        def save_checkpoint(self): (self.out/'restart.pt').write_text('consistent checkpoint')
+        def advance_mc(self,*args): pass
+        def advance_fmbd(self,*args): pass
+        def route(self,*args): pass
+        def detect_docking(self,*args): pass
+        def run(self): return 'original'
+    def timings(world,final=False):
+        (world.out/'performance_timings.json').write_text(json.dumps(dict(final=final,methods={})))
+    def guarded_run(world):
+        world.snapshot('final')
+        world.save_checkpoint()
+        world._dcd_publisher.finish()
+        return 'time_reached'
+    original=types.SimpleNamespace(Assembly=Base,original_run=Base.run,save_timings=timings)
+    cls=module.make_async_assembly(original,Publisher,guarded_run,min_interval_s=60.,copy_budget_fraction=.05)
+    for name in ('advance_mc','advance_fmbd','route','detect_docking'):
+        assert getattr(cls,name) is getattr(Base,name)
+    world=cls(dict(seed=123),tmp_path)
+    raw=world.dcd.writer
+    assert raw.frame_count == raw.publications == 1
+    world.snapshot('MC');world.snapshot('FMBD')
+    assert raw.frame_count == 3 and raw.publications == 1
+    assert world._dcd_publisher.requests == 2
+    assert world.run() == 'time_reached'
+    assert raw.frame_count == 4 and raw.publications == 2
+    assert world._dcd_publisher.finishes == 1
+    assert world.cfg['seed'] == 123
+    assert world._dcd_publisher.options == dict(min_interval_s=60.,copy_budget_fraction=.05)
+    assert json.loads((tmp_path/'performance_timings.json').read_text())['dcd_publication']['published'] == 1
+    previous=(tmp_path/'restart.pt').read_bytes()
+    world._advancing=True
+    with pytest.raises(RuntimeError,match='incomplete interval'):
+        world.save_checkpoint()
+    assert (tmp_path/'restart.pt').read_bytes() == previous

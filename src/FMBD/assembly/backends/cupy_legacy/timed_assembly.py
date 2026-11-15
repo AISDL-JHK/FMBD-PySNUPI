@@ -31,6 +31,7 @@ def save_timings(world, final=False):
         mc_batch_stats=(world._batched_mc.counters if hasattr(world, '_batched_mc') else {}),
         resident_mc_stats=(world._resident_cluster.counters if hasattr(world, '_resident_cluster') else {}),
         fpt_screen_stats=(world._fpt_screen.counters if hasattr(world, '_fpt_screen') else {}),
+        dcd_publication=(world._dcd_publisher.status if hasattr(world,'_dcd_publisher') else {}),
     ))
 
 

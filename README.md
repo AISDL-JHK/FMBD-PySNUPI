@@ -49,6 +49,13 @@ path and do not automatically acquire fused CUDA-packet performance.
 
 ### Safe live trajectories
 
+Assembly output separates lossless frame recording from viewer publication.
+It uses a single background copier with a pinned complete-frame prefix and
+adaptive publication intervals (minimum 60 seconds, target 5% copy duty).
+Integration does not wait for ordinary full-file viewer copies; normal
+finalization drains the copier and publishes all final frames. See the
+[assembly guide](docs/assembly.md) for its independent output policy options.
+
 `DCDTrajectoryWriter(path, every=100, publish_every=10)` saves coordinates
 every 100 integration steps and publishes a complete viewer-readable DCD
 every 10 saved frames. Initial and final publication are always attempted.

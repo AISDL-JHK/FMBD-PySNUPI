@@ -20,12 +20,17 @@ class AssemblyOptions:
     seed: int = 0
     snapshot_interval_us: float = 1.0
     checkpoint_interval_s: float = 30.0
+    dcd_publish_min_interval_s: float = 60.0
+    dcd_copy_budget_fraction: float = 0.05
 
     def __post_init__(self):
         for name in ('box_nm', 'dt_mc_ps', 'dt_fmbd_ps', 'temperature_K',
-                     'handoff_nm', 'guard_nm', 'snapshot_interval_us', 'checkpoint_interval_s'):
+                     'handoff_nm', 'guard_nm', 'snapshot_interval_us', 'checkpoint_interval_s',
+                     'dcd_publish_min_interval_s'):
             _positive(getattr(self, name), name)
         _positive(self.post_dock_relaxation_ns, 'post_dock_relaxation_ns', zero=True)
+        if not math.isfinite(self.dcd_copy_budget_fraction) or not 0. < self.dcd_copy_budget_fraction < 1.:
+            raise ValueError('dcd_copy_budget_fraction must be between zero and one')
         ratio = self.dt_mc_ps / self.dt_fmbd_ps
         if ratio < 1 or abs(ratio - round(ratio)) > 1.e-10:
             raise ValueError('dt_mc_ps must be an integer multiple of dt_fmbd_ps')

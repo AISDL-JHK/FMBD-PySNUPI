@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 import torch
 from FMBD.observer.trajectory import PDBTopologyWriter, InterBodyBond
-from FMBD.observer._live_dcd import LiveDCDFile
+from FMBD.observer._live_dcd import LiveDCDFile, LiveDCDPublisher
 
 
 def atomic_json(path, data):
@@ -30,6 +30,9 @@ class AssemblyOutput:
         self.csv = csv.writer(self.frames); self.csv.writerow(['frame','time_ps','time_us','phase'])
         self.dcd = LiveDCDFile(self.path/'trajectory.dcd',sum(b.model.n_node for b in sim.system.bodies.values()),
                                sim.options.snapshot_interval_us*1.e6)
+        self.publisher = LiveDCDPublisher(self.dcd,
+            min_interval_s=sim.options.dcd_publish_min_interval_s,
+            copy_budget_fraction=sim.options.dcd_copy_budget_fraction)
         self.next_snapshot = sim.time_ps
         self.last_checkpoint = time.perf_counter()
         self.last_snapshot_time = None
@@ -53,9 +56,15 @@ class AssemblyOutput:
             self.dcd.append(xyz)
             self.csv.writerow([self.dcd.frame_count,sim.time_ps,sim.time_us,phase]); self.frames.flush()
             self.last_snapshot_time = sim.time_ps
-        self.dcd.publish()
+        if phase == 'initial':
+            self.dcd.publish()
+        elif phase != 'final':
+            self.publisher.request()
         self.next_snapshot = sim.time_ps+sim.options.snapshot_interval_us*1.e6
-        atomic_json(self.path/'progress.json',sim.progress())
+        atomic_json(self.path/'progress.json',self.progress(sim))
+
+    def progress(self, sim):
+        return dict(sim.progress(),dcd_publication=self.publisher.status)
 
     def maybe_write(self, sim, phase):
         if sim.time_ps >= self.next_snapshot-1.e-8:
@@ -64,7 +73,7 @@ class AssemblyOutput:
         if now-self.last_checkpoint >= sim.options.checkpoint_interval_s:
             from .restart import save_restart
             save_restart(sim,self.path/'restart.pt')
-            atomic_json(self.path/'progress.json',sim.progress())
+            atomic_json(self.path/'progress.json',self.progress(sim))
             self.last_checkpoint = now
 
     def finish(self, sim, reason):
@@ -72,25 +81,38 @@ class AssemblyOutput:
         errors = []
         try:
             if not sim._state_valid:
-                # Keep the last valid on-disk checkpoint and trajectory intact;
-                # the current in-memory geometry may be only partly advanced.
-                atomic_json(self.path/'progress.json',sim.progress())
-                atomic_json(self.path/'summary.json',dict(sim.progress(),reason='error',
-                    frames=self.dcd.frame_count, checkpoint_preserved=True,
-                    error='Incomplete macro step; resume only the previous valid restart.pt'))
-                return
-            for action in (lambda: self.snapshot(sim,'final'),
-                           lambda: self.write_pdb(sim,'final_structure.pdb'),
-                           lambda: save_restart(sim,self.path/'restart.pt')):
+                # Only drain an already pinned committed snapshot. The current
+                # geometry may be partly advanced and must not be exported.
                 try:
-                    action()
+                    self.publisher.wait()
                 except Exception as error:
                     errors.append(error)
-            if not self.dcd.publish():
-                self.dcd.publish(self.path/'trajectory_complete.dcd')
-            atomic_json(self.path/'summary.json',dict(sim.progress(),reason='error' if errors else reason,
-                frames=self.dcd.frame_count, output_errors=[str(e) for e in errors]))
+                atomic_json(self.path/'progress.json',self.progress(sim))
+                atomic_json(self.path/'summary.json',dict(self.progress(sim),reason='error',
+                    frames=self.dcd.frame_count, checkpoint_preserved=True,
+                    output_errors=[str(e) for e in errors],
+                    error='Incomplete macro step; resume only the previous valid restart.pt'))
+            else:
+                # Persist the committed physical state before waiting for a
+                # potentially large final complete viewer snapshot.
+                for action in (lambda: self.snapshot(sim,'final'),
+                               lambda: self.write_pdb(sim,'final_structure.pdb'),
+                               lambda: save_restart(sim,self.path/'restart.pt')):
+                    try:
+                        action()
+                    except Exception as error:
+                        errors.append(error)
+                try:
+                    if not self.publisher.finish():
+                        self.publisher.finish(self.path/'trajectory_complete.dcd')
+                except Exception as error:
+                    errors.append(error)
+                atomic_json(self.path/'summary.json',dict(self.progress(sim),reason='error' if errors else reason,
+                    frames=self.dcd.frame_count, output_errors=[str(e) for e in errors]))
         finally:
-            self.events.close();self.log.close();self.frames.close()
+            try:
+                self.publisher.wait()
+            finally:
+                self.events.close();self.log.close();self.frames.close()
         if errors:
             raise errors[0]

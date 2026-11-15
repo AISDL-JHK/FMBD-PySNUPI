@@ -52,8 +52,9 @@ def signature(sim):
             interaction_range_nm=getattr(item,'interaction_range_nm',None),
             conservative=getattr(item,'conservative',False)))
     options = asdict(sim.options)
-    for key in ('snapshot_interval_us', 'checkpoint_interval_s'):
-        options.pop(key)
+    for key in ('snapshot_interval_us', 'checkpoint_interval_s',
+                'dcd_publish_min_interval_s', 'dcd_copy_budget_fraction'):
+        options.pop(key, None)
     # A shared immutable model is common for 47/94-body assembly. Hash its
     # tensor data once per signature call, not once per body. Do not retain a
     # cross-call cache: callers can still mutate tensors in a frozen model.

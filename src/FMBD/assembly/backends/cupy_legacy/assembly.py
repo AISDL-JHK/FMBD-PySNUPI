@@ -33,7 +33,7 @@ from FMBD import (Body, BodyModel, BodyState, DynamicsOptions, FMBDSystem,
 from FMBD.interaction import DebyeHuckelInteraction
 from FMBD.protocol.base import SimulationContext
 from FMBD.observer.trajectory import PDBTopologyWriter, InterBodyBond
-from FMBD.observer._live_dcd import LiveDCDFile
+from FMBD.observer._live_dcd import LiveDCDFile, LiveDCDPublisher
 
 LEFT = np.array([0, 147, 294, 441, 588, 730])
 RIGHT = np.array([146, 293, 440, 587, 729, 871])
@@ -313,6 +313,9 @@ class Assembly:
         self.frame_csv=csv.writer(self.frames)
         self.frame_csv.writerow(['frame','time_ps','time_us','phase','active_groups','n_clusters','wall_time'])
         self.dcd=LiveDCDFile(self.out/'trajectory.dcd',self.n*self.model.n_node,2500.)
+        self._dcd_publisher=LiveDCDPublisher(self.dcd,
+            min_interval_s=self.cfg.get('dcd_publish_min_interval_s',60.),
+            copy_budget_fraction=self.cfg.get('dcd_copy_budget_fraction',.05))
         self.last_publish_wall=0.
         self.event('start',config=cfg,restart=checkpoint is not None)
         self.snapshot('initial')
@@ -771,11 +774,14 @@ class Assembly:
 
     def snapshot(self,phase):
         self.dcd.append(host(self.xyz).reshape(-1,3))
-        if phase in ('initial','final') or time.perf_counter()-self.last_publish_wall>=self.cfg.get('dcd_publish_wall_s',1.):
+        if phase=='initial':
             self.dcd.publish();self.last_publish_wall=time.perf_counter()
+        elif phase!='final':
+            self._dcd_publisher.request()
         self.frame_csv.writerow([self.dcd.frame_count-1,self.t_ps,self.t_ps/1.e6,phase,
                                 len(self.active_groups),len(self.clusters),now()])
-        value=dict(status='stopped' if phase=='final' else 'running',updated_at=now(),time_us=self.t_ps/1.e6,phase=phase,
+        value=dict(dcd_publication=self._dcd_publisher.status,
+            status='stopped' if phase=='final' else 'running',updated_at=now(),time_us=self.t_ps/1.e6,phase=phase,
             active_groups=[list(g) for g in self.active_groups],
             post_dock_relaxation=self.relaxation_status(),
             clusters=[dict(members=list(c.members),free_ports=sum((i,p) not in self.occupied for i in c.members for p in ('L','R')),
@@ -917,8 +923,16 @@ class Assembly:
             for action in actions:
                 try:action()
                 except BaseException as exc:finalization_errors.append(exc)
+            publisher=getattr(self,'_dcd_publisher',None)
+            if publisher is not None:
+                try:
+                    if state_consistent:
+                        if not publisher.finish():publisher.finish(self.out/'trajectory_complete.dcd')
+                    else:publisher.wait()
+                except BaseException as exc:finalization_errors.append(exc)
             try:
-                summary=dict(status=('error' if finalization_errors or reason=='error' else
+                summary=dict(dcd_publication=None if publisher is None else publisher.status,
+                    status=('error' if finalization_errors or reason=='error' else
                                      'completed' if reason=='time_reached' else 'stopped'),
                     reason='finalization_error' if finalization_errors else reason,
                     simulation_stop_reason=reason,
