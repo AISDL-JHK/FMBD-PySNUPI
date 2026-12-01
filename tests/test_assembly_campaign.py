@@ -175,7 +175,7 @@ def test_all_packaged_cuda_source_strings_match_versioned_hashes():
     actual = {path.name: constants for path in BACKEND.glob('*.py')
               if (constants := _cuda_constants(path))}
     assert actual == CUDA_CONSTANT_SHA256
-    assert sum(map(len, actual.values())) == 10
+    assert sum(map(len, actual.values())) == 11
 
 
 def test_helpers_have_no_archive_imports_or_install_directory_writes():

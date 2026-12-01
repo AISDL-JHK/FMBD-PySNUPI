@@ -13,10 +13,11 @@ ARCHIVED_CUDA_CONSTANT_SHA256 = {'assembly.py': {'POSE_CUDA': '171c0b2394be5d71b
 CUDA_CONSTANT_SHA256 = {'assembly.py': {'POSE_CUDA': '171c0b2394be5d71b6817d97846c7844eae026be2b86e90f5fd33a72226460a6'},
  'batched_mc.py': {'MC_CUDA': '48bab38aa05b87d532e79361679b6be0d4f89ef4b69bf49a804b2871de7de5fe'},
  'fpt_screen.py': {'CUDA': '5197455054d6dc24255665344ca7d613e4e6adcc1e7689161211d45fa1578054'},
- 'gpu_neighbor_list.py': {'CUDA': '3af5b7b2d67c5323e3ced5c123f8de1f7dd587f6bb775e6c192f1d71af1edc8c'},
+ 'gpu_neighbor_list.py': {'CUDA': '3af5b7b2d67c5323e3ced5c123f8de1f7dd587f6bb775e6c192f1d71af1edc8c',
+                          'CELL_CUDA': '556b0277e264c9cf6b04c21281572075e397b2ef58c61d911ffc5db77923661d'},
  'gpu_pair_energy.py': {'CUDA': 'a81b53ac8e410efa9352af32b0f55322367d8470547a9915dfa92dd152f17109'},
  'resident_buffer.py': {'_CUDA': '26ed521562af283f39b8f46845bf6371e2d95b7391eafc73c7dda525a0b23e52'},
- 'resident_cluster_mc.py': {'CUDA': '50d21f9f539172f6b87f56b5f7d63486041bd12c24645b4177d0889a6c9c7b42'},
+ 'resident_cluster_mc.py': {'CUDA': '830f347e2d40890640ea97c711f945d03e68614afa32ba93c7829c9246d4eb63'},
  'resident_dmc.py': {'CUDA': '01895f1d9603b905e7faaa38de246f09526a6a2340bdc4aaba98825aacd613db'},
  'resident_far.py': {'_ROTATION_CUDA': '178af65b764bcb500439c1808a5c842477115dacb981918b0026aea7b03ae131'},
  'resident_fpt.py': {'CUDA_SOURCE': '68a3f83646d430276858f5714994a3b4cbedf0ed2720ed1b596c34f5c3f5e322'}}
