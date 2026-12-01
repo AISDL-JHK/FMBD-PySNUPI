@@ -19,7 +19,7 @@ from FMBD import (
     IntegratorOptions,
     InterBodyBond,
     OverdampedFMBDIntegrator,
-    PDBTopologyWriter,
+    MMCIFTopologyWriter,
     PiecewiseProtocol,
     Simulation,
 )
@@ -75,7 +75,7 @@ def main() -> None:
     )
 
     observers = [
-        PDBTopologyWriter("output/system.pdb", inter_body_bonds=[InterBodyBond("a", 0, "b", 0)]),
+        MMCIFTopologyWriter("output/system.cif", inter_body_bonds=[InterBodyBond("a", 0, "b", 0)]),
         DCDTrajectoryWriter("output/trajectory.dcd", every=1_000),
     ]
     simulation = Simulation(

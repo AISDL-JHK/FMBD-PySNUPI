@@ -82,25 +82,32 @@ The journal retains all recorded frames for recovery.
 
 Snapshots are copied with bounded memory, but copy cost grows with trajectory
 length. Increase `publish_every` for long runs; it does not change sampling or
-discard any saved frames. Both topology-PDB and DCD coordinates use **nm** by
-default, matching PySNUPI coarse outputs and FMBD's internal length unit.
-General molecular viewers may assume Angstrom; interpret displayed distances
-accordingly. For Angstrom output, set `coordinate_scale=10.0` on **both**
-`PDBTopologyWriter` and `DCDTrajectoryWriter`. Earlier FMBD outputs used Angstrom;
-existing files are not converted by this change. The archived NumPy/CuPy backend
-retains its original output convention.
+discard any saved frames. **FMBD 0.3 defaults to coarse mmCIF + PSF structure
+output**, with `load_vmd.tcl` for explicit FE/crossover connectivity and numeric
+body SEGIDs. Every coordinate record is one FE node, not a reconstructed atom.
+`Simulation(..., output_dir=...)` adds `system.cif`/`system.psf` when no structure
+observer was selected. Assembly outputs also include `final_structure.cif`/`.psf`.
+The DCD observer and log intervals retain their existing behavior.
 
-PDB output assigns every body a unique **numeric SEGID** (columns 73–76),
-starting at `0` in body registration order. Use a selection such as `segid 26`
-in MDAnalysis or VMD; single-character chain IDs may repeat and are auxiliary.
-These labels identify individual bodies, including bodies joined in a cluster.
-To keep original IDs when exporting a subset, pass a complete mapping such as
-`PDBTopologyWriter(path, body_ids={"u2": 2, "u42": 42})`. IDs must be unique
-integers from 0 to 9999. `REMARK 950` records map IDs to body names and inclusive,
-one-based atom ranges. SNUPY helix IDs are retained in `REMARK 951` atom-range
-records; choose `segid_mode="helix"` to retain the former helix SEGIDs instead
-(blank for generic models). Atom order, residue information and DCD indexing
-are unchanged; existing output files are not rewritten.
+```python
+from FMBD import MMCIFTopologyWriter, DCDTrajectoryWriter
+observers = [MMCIFTopologyWriter("output/system.cif"),
+             DCDTrajectoryWriter("output/trajectory.dcd", every=500)]
+```
+
+mmCIF uses standard **Angstrom** coordinates; native DCD, NPZ and dynamics remain
+in **nm**. Source the generated VMD loader and run `fmbd_load /path/to/output
+initial 1 nm` to reconcile units, PBC dimensions, node ordering and explicit
+bonds. Use `angstrom` as the last argument for Angstrom display. Numeric body IDs
+are retained through docking and can be supplied with `body_ids={"u2":2,"u42":42}`.
+SNUPY residue/base information, helix IDs and all coarse edges are retained in
+mmCIF categories; PSF carries explicit visualization bonds. Its charge 0/mass 1
+are visualization placeholders and never simulation inputs.
+
+`PDBTopologyWriter` remains an explicit compatibility choice for structures with
+at most 99,999 nodes. Its coordinates remain nm unless `coordinate_scale` is set.
+Previously generated files and the archived standalone NumPy/CuPy API are not
+converted. See [structure output and migration](docs/structure_output.md).
 
 Process log records follow the DCD frame-saving interval (`every`), independently
 of the public DCD snapshot publication interval (`publish_every`). Simulation
@@ -109,8 +116,8 @@ diagnostics on logged steps, even if `diagnostics_every` is omitted. If multiple
 DCD writers are registered, the first sets the log interval. Without a DCD
 writer, the log writer's configured interval is used.
 The default saving/logging interval is 500 integration steps (2.5 ns at dt=5 ps).
-Pass `InterBodyBond` entries to `PDBTopologyWriter` to include linker CONECT
-bonds; an implicit ssDNA linker is a bond, not an explicit nucleotide chain.
+Pass `InterBodyBond` entries to `MMCIFTopologyWriter` to include linker edges;
+an implicit ssDNA linker is a bond, not an explicit nucleotide chain.
 
 ### Single-strand connectors
 

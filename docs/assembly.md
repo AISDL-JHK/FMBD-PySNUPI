@@ -204,14 +204,13 @@ MC의 상호작용은 에너지에 따른 수락·거절로 반영하며, 힘에
 
 ## 출력과 재시작
 
-새로 생성하는 `system.pdb`와 최종 구조 PDB는 각 body를 숫자 SEGID로
-구분합니다. 기본 번호는 시스템 등록 순서의 `0, 1, 2, …`이며, 결합·강체화로
-클러스터 구성이 바뀌어도 개별 body 번호는 유지됩니다. 예를 들어 `segid 26`은
-27번째 등록 body입니다. chain 문자는 반복될 수 있으므로 body 선택에는
-SEGID를 사용하세요. `REMARK 950`에 이름·atom 범위 매핑이 있고, SNUPY helix
-정보가 있으면 `REMARK 951`에 보존됩니다. 이전 출력 파일을 다시 쓰거나 DCD
-atom 순서를 바꾸지는 않습니다. 개별 writer의 번호 지정과 기존 helix SEGID
-옵션은 [PDB/DCD 안내](quickstart_ko.md#5-pdbdcd-출력)를 참고하세요.
+기본 구조 출력은 `system.cif`/`system.psf`와 `final_structure.cif`/`.psf`입니다.
+모든 레코드는 coarse FE 절점 하나이며, 바디 번호는 등록 순서 `0, 1, 2, …`로
+mmCIF body-map과 PSF SEGID에 보존됩니다. 결합·강체화 후에도 번호는 유지됩니다.
+mmCIF 좌표는 Å, 기존 DCD는 nm입니다. 함께 생성되는 `load_vmd.tcl`을 source한 뒤
+`fmbd_load /path/to/output initial 1 nm`로 읽으면 단위·주기 박스와 FE 연결선이 맞춰집니다.
+일반 API와 GPU campaign의 새 출력에 적용하며 기존 파일·DCD 순서·로그·적분은 바꾸지 않습니다.
+자세한 형식과 호환 PDB 선택은 [구조 출력 안내](structure_output.md)를 참고하세요.
 
 궤적 기록과 뷰어용 DCD 게시는 분리됩니다. 모든 프레임은 기존 시점에
 append-only `.trajectory.dcd.stream`에 기록하고, 공개 `trajectory.dcd`는

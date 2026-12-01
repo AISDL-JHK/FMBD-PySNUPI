@@ -173,8 +173,8 @@ def test_heterogeneous_output_uses_total_node_count(tmp_path):
     sim = _build(mixed=True, output_dir=tmp_path/'run')
     sim.step()
     sim.finish()
-    atoms = [line for line in (tmp_path/'run'/'system.pdb').read_text().splitlines()
-             if line.startswith(('ATOM  ', 'HETATM'))]
+    atoms = [line for line in (tmp_path/'run'/'system.cif').read_text().splitlines()
+             if line.startswith('ATOM ')]
     assert len(atoms) == 2+3+4
     assert (tmp_path/'run'/'trajectory.dcd').is_file()
     assert (tmp_path/'run'/'restart.pt').is_file()

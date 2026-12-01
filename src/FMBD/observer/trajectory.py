@@ -155,6 +155,8 @@ class PDBTopologyWriter:
             raise ValueError("PDB segid_mode must be 'body' or 'helix'")
         bodies = simulation.system.bodies
         body_ids = _pdb_body_ids(tuple(bodies), self.body_ids)
+        if sum(body.model.n_node for body in bodies.values()) > 99999:
+            raise ValueError("Standard PDB supports at most 99,999 nodes; use MMCIFTopologyWriter")
         topologies = {name: _snupy_topology(body) for name, body in bodies.items()}
         if any(body.reconstruction is None for body in bodies.values()):
             raise RuntimeError("system must be reconstructed before PDB output")

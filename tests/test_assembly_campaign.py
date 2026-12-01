@@ -235,13 +235,13 @@ def test_final_output_failure_preserves_primary_exception_and_other_outputs(tmp_
         def route(self): raise ValueError('primary route failure')
         def event(self, *args, **kwargs): pass
         def snapshot(self, phase): raise OSError('DCD write failed')
-        def write_pdb(self, path): path.write_text('final PDB')
+        def write_structure(self, path): path.write_text('final mmCIF')
         def save_checkpoint(self): (self.out / 'restart.pt').write_text('final checkpoint')
         def relaxation_status(self): return []
     world = World()
     with pytest.raises(ValueError, match='primary route failure'):
         namespace['run'](world)
-    assert (tmp_path / 'final_structure.pdb').is_file()
+    assert (tmp_path / 'final_structure.cif').is_file()
     assert (tmp_path / 'restart.pt').is_file()
     summary = json.loads((tmp_path / 'summary.json').read_text())
     assert summary['reason'] == 'finalization_error'
@@ -288,7 +288,7 @@ def test_partial_interval_error_preserves_checkpoint_and_clock(tmp_path, stage, 
         def event(self, *args, **kwargs): pass
         def relaxation_status(self): return []
         def snapshot(self, phase): self.exports.append(('snapshot', phase))
-        def write_pdb(self, path): self.exports.append(('pdb', path))
+        def write_structure(self, path): self.exports.append(('structure', path))
         def save_checkpoint(self):
             self.exports.append(('restart', None))
             checkpoint.write_bytes(b'INVALID partial state')
@@ -331,7 +331,7 @@ def test_successful_interval_commits_before_checkpoint(tmp_path):
         def event(self, *args, **kwargs): pass
         def relaxation_status(self): return []
         def snapshot(self, phase): pass
-        def write_pdb(self, path): path.write_text('valid final PDB')
+        def write_structure(self, path): path.write_text('valid final mmCIF')
         def save_checkpoint(self):
             assert self._state_valid and not self._advancing
             self.checkpoint_states.append(self.t_ps)

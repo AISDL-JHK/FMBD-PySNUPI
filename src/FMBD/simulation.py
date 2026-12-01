@@ -64,6 +64,10 @@ class Simulation:
         from FMBD.observer.log import SimulationLogWriter
         if not any(isinstance(observer, SimulationLogWriter) for observer in self.observers):
             self.observers.append(SimulationLogWriter(Path(self.output_dir) / "simulation.log"))
+        from FMBD.observer import MMCIFTopologyWriter, PSFTopologyWriter, PDBTopologyWriter
+        if not any(isinstance(observer, (MMCIFTopologyWriter, PSFTopologyWriter, PDBTopologyWriter))
+                   for observer in self.observers):
+            self.observers.append(MMCIFTopologyWriter(Path(self.output_dir) / "system.cif"))
 
     def _constitutive_groups(self):
         """Validate changed registrations and group only identical model/provider pairs."""

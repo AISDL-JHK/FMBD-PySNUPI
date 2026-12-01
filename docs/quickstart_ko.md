@@ -17,7 +17,7 @@ python -m pip install -e ".[trajectory]"
 ```
 
 `trajectory` extra는 궤적 읽기·검토를 위한 MDAnalysis를 설치합니다.
-PDB/DCD 출력 자체는 `python -m pip install -e .`만으로 가능합니다.
+mmCIF/PSF/DCD 출력 자체는 `python -m pip install -e .`만으로 가능합니다.
 
 CUDA에서는 서버 드라이버와 CUDA runtime에 맞는 Torch를 먼저 설치한 뒤
 FMBD-SNUPI를 설치합니다. 실행 device는 모델을 읽을 때 지정합니다.
@@ -238,42 +238,46 @@ Morse 항은 `D*(exp(-2*a*(r-rm))-2*exp(-a*(r-rm)))`에 별도의 C3
 새 물리는 `compute(system, context, diagnostics)`가 `InteractionResult`를
 반환하도록 작성한 뒤 `system.add_interaction(...)`으로 넣습니다.
 
-## 5. PDB/DCD 출력
+## 5. mmCIF/PSF/DCD 출력
 
 ```python
+from FMBD import MMCIFTopologyWriter, DCDTrajectoryWriter
 observers = [
-    PDBTopologyWriter("output/system.pdb"),
+    MMCIFTopologyWriter("output/system.cif"),
     DCDTrajectoryWriter("output/trajectory.dcd", every=1000),
 ]
 ```
 
-PDB는 시작 시 한 번 생성하며 각 body의 internal connectivity와 선택한
-`InterBodyBond`를 포함합니다. DCD는 초기 프레임, `every` 간격 프레임,
-그리고 마지막 프레임을 기록합니다. 내부 좌표와 기본 PDB/DCD 출력 단위는
-nm입니다. Å 출력이 필요하면 두 writer 모두 `coordinate_scale=10.0`으로
-설정합니다.
+기본 구조 형식은 coarse mmCIF이며, FE 절점 하나를 좌표 하나로 저장합니다.
+기본 writer는 mmCIF와 동일 순서의 PSF 연결 topology, `load_vmd.tcl`을 만듭니다.
+일반 `Simulation(..., output_dir=...)`도 구조 observer를 따로 지정하지 않으면
+`system.cif` writer를 등록합니다. 조립 API는 초기·최종 구조를 모두 자동 기록합니다.
 
-각 body는 PDB의 SEGID 필드(73–76열)에 등록 순서대로 `0, 1, 2, …`의
-고유 숫자로 기록됩니다. 예를 들어 MDAnalysis나 VMD에서 `segid 26`으로
-해당 body만 선택할 수 있습니다. chain 문자는 반복될 수 있으므로 body를
-구분할 때는 SEGID를 사용합니다. 결합체를 이루어도 각 body의 번호는 유지됩니다.
+mmCIF 좌표는 표준 Å, 내부 상태와 기본 DCD는 nm입니다. VMD에서는 다음처럼
+생성된 로더를 사용해 좌표와 주기 박스의 단위를 함께 맞춥니다.
 
-일부 body만 추출하면서 원래 번호를 유지하려면 전체 이름→번호 매핑을 지정합니다.
-
-```python
-PDBTopologyWriter("subset.pdb", body_ids={"u2": 2, "u42": 42})
+```tcl
+source /path/to/output/load_vmd.tcl
+fmbd_load /path/to/output initial 1 nm
 ```
 
-번호는 중복 없는 0–9999의 정수여야 합니다. `REMARK 950`에는 body 번호·이름과
-1부터 시작하는 양끝 포함 atom 범위를, `REMARK 951`에는 SNUPY helix 번호와
-atom 범위를 저장합니다. 기존 helix SEGID가 필요하면 `segid_mode="helix"`를
-지정합니다(일반 모델의 SEGID는 공백). 좌표·atom 순서·residue 정보와 DCD 대응은
-유지하며, 이미 생성된 파일은 변경하지 않습니다.
+마지막 인자를 `angstrom`으로 바꾸면 Å로 표시합니다. PSF에서 FE/crossover
+연결선과 숫자 SEGID를 읽으며 거리 기반 bond guessing을 사용하지 않습니다.
+`segid 26`으로 27번째 body를 선택할 수 있습니다. 일부 body의 원래 번호도 유지할 수 있습니다.
+
+```python
+MMCIFTopologyWriter("subset.cif", body_ids={"u2": 2, "u42": 42})
+```
+
+mmCIF의 body-map, node helix 정보와 연결 표는 큰 시스템에도 보존됩니다.
+명시적 `PDBTopologyWriter`는 99,999절점 이하의 호환용 선택으로 남아 있고,
+기존 nm 좌표·numeric SEGID 동작은 유지합니다. 이전 파일은 자동 변환하지 않습니다.
+상세 API·단위·호환성은 [기본 구조 출력 안내](structure_output.md)를 참고하세요.
 
 실시간 DCD는 `.<파일명>.stream`에 프레임을 기록하고, 완전한 기록의
 snapshot을 `trajectory.dcd`로 원자적으로 교체합니다. 프레임마다 기록
 파일을 flush하고 닫으므로 메모리에 전체 궤적을 누적하지 않습니다.
-PDB/DCD를 쓰는 데 MDAnalysis는 필요하지 않습니다.
+mmCIF/PSF/DCD를 쓰는 데 MDAnalysis는 필요하지 않습니다.
 
 `every`는 적분 스텝 기준 저장 간격이며, `publish_every`는 저장 프레임
 기준 Viewer용 DCD 갱신 간격입니다. 기본 `publish_every=10`이고 초기·최종
@@ -355,7 +359,7 @@ python examples/baseline_two_body.py
 
 예제는 사용 가능한 CUDA device를 우선 선택하고, 없으면 CPU로 실행합니다.
 실행 중 `output/simulation.log`,
-`output/system.pdb`, `output/trajectory.dcd`가 순차적으로 기록됩니다.
+`output/system.cif`/`system.psf`, `output/trajectory.dcd`가 순차적으로 기록됩니다.
 
 ## 주의 사항
 

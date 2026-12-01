@@ -278,20 +278,22 @@ def test_output_initial_checkpoint_and_final_time_table(tmp_path):
     assert float(rows[0]["time_ps"]) == 0.0
     assert float(rows[-1]["time_ps"]) == 17.0
     assert (output/"trajectory.dcd").stat().st_size > 0
-    assert (output/"final_structure.pdb").is_file()
+    assert (output/"final_structure.cif").is_file()
+    assert (output/"final_structure.psf").is_file()
+    assert (output/"load_vmd.tcl").is_file()
 
 
-def test_pdb_body_ids_survive_docking_and_rigidification(tmp_path):
+def test_mmcif_body_ids_survive_docking_and_rigidification(tmp_path):
     simulation = _bonding_simulation(three=True)
     simulation.output_dir = tmp_path / "output"
     simulation.run(end_us=40.0 / 1.e6)
     assert simulation.stats["dockings"] == 1
     assert ("a", "b") in simulation.clusters
     assert not simulation.active
-    for name in ("system.pdb", "final_structure.pdb"):
+    for name in ("system.cif", "final_structure.cif"):
         atoms = [line for line in (simulation.output_dir / name).read_text().splitlines()
-                 if line.startswith("ATOM  ")]
-        assert [atom[72:76].strip() for atom in atoms] == ["0", "1", "2"]
+                 if line.startswith("ATOM ")]
+        assert [atom.split()[6] for atom in atoms] == ["0", "1", "2"]
 
 
 def test_output_rejects_any_nonempty_directory(tmp_path):
@@ -325,7 +327,7 @@ def test_output_finalizes_even_if_observer_finish_raises(tmp_path):
     final = torch.load(output/"restart.pt", map_location="cpu", weights_only=False)
     assert final["time_ps"] == 17.0
     assert (output/"summary.json").is_file()
-    assert (output/"final_structure.pdb").is_file()
+    assert (output/"final_structure.cif").is_file()
     assert simulation._output.events.closed
     assert simulation._output.log.closed
     assert simulation._output.frames.closed

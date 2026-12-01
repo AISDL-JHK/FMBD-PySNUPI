@@ -5,7 +5,8 @@ import os
 from pathlib import Path
 import time
 import torch
-from FMBD.observer.trajectory import PDBTopologyWriter, InterBodyBond
+from FMBD.observer.trajectory import InterBodyBond
+from FMBD.observer.structure import MMCIFTopologyWriter
 from FMBD.observer._live_dcd import LiveDCDFile, LiveDCDPublisher
 
 
@@ -36,19 +37,19 @@ class AssemblyOutput:
         self.next_snapshot = sim.time_ps
         self.last_checkpoint = time.perf_counter()
         self.last_snapshot_time = None
-        self.write_pdb(sim, 'system.pdb')
+        self.write_structure(sim, 'system.cif')
         atomic_json(self.path/'config.json',__import__('dataclasses').asdict(sim.options))
 
     def event(self, row):
         self.events.write(json.dumps(row,allow_nan=False)+'\n')
         self.log.write(f"t={row['time_us']:.12g} us {row['event']} {json.dumps(row,allow_nan=False)}\n")
 
-    def write_pdb(self, sim, name):
+    def write_structure(self, sim, name):
         edges = []
         for a,b in sim.bonds:
             sa,sb = sim._sites[a],sim._sites[b]
             edges.extend(InterBodyBond(sa.body,i,sb.body,j) for i,j in zip(sa.nodes,sb.nodes))
-        PDBTopologyWriter(self.path/name, inter_body_bonds=edges).on_start(sim,sim._context())
+        MMCIFTopologyWriter(self.path/name, inter_body_bonds=edges).on_start(sim,sim._context())
 
     def snapshot(self, sim, phase):
         if self.last_snapshot_time != sim.time_ps:
@@ -96,7 +97,7 @@ class AssemblyOutput:
                 # Persist the committed physical state before waiting for a
                 # potentially large final complete viewer snapshot.
                 for action in (lambda: self.snapshot(sim,'final'),
-                               lambda: self.write_pdb(sim,'final_structure.pdb'),
+                               lambda: self.write_structure(sim,'final_structure.cif'),
                                lambda: save_restart(sim,self.path/'restart.pt')):
                     try:
                         action()

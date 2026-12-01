@@ -112,7 +112,7 @@ def branch(args):
     from FMBD.core.forces import NodalWrench
     from FMBD.interaction.base import InteractionResult
     from FMBD.protocol import SimulationContext
-    from FMBD.observer.trajectory import DCDTrajectoryWriter,PDBTopologyWriter,InterBodyBond
+    from FMBD import DCDTrajectoryWriter,MMCIFTopologyWriter,InterBodyBond
     from FMBD.assembly.backends.cupy_legacy.custom_potential import CalibratedCaptureInteraction,DockingMorseParameters
     root=Path(args.out);manifest=json.loads((root/'manifest.json').read_text(encoding='utf-8'))
     if manifest['source_checkpoint_sha256']!=digest(args.checkpoint):raise ValueError('Source checkpoint changed')
@@ -166,7 +166,7 @@ def branch(args):
     for i,a,j,b in manifest['bonds']:
         links.extend(InterBodyBond(f'u{i}',int(na),f'u{j}',int(nb)) for na,nb in zip(PORTS[a],PORTS[b]))
     body_ids={f'u{i}':i for i in MEMBERS}
-    observers=[PDBTopologyWriter(out/'initial.pdb',inter_body_bonds=links,body_ids=body_ids),DCDTrajectoryWriter(out/'trajectory.dcd',every=200,publish_every=20)]
+    observers=[MMCIFTopologyWriter(out/'initial.cif',inter_body_bonds=links,body_ids=body_ids),DCDTrajectoryWriter(out/'trajectory.dcd',every=200,publish_every=20)]
     sim=Simulation(system,Clock(),integrator,observers=observers,
         internal_force_model=None if provider is None else {name:provider for name in system.bodies})
     sim.initialize();q_initial=torch.stack([b.state.q for b in system.bodies.values()]).clone()
@@ -226,7 +226,7 @@ def branch(args):
                         write_json(out/'progress.json',dict(status='running',mode=args.mode,**row));sim.save_restart(out/'restart.pt')
                         print(json.dumps(dict(stage='progress',mode=args.mode,**row)),flush=True)
         torch.cuda.synchronize();elapsed=time.perf_counter()-start
-        sim.finish();PDBTopologyWriter(out/'final.pdb',inter_body_bonds=links,body_ids=body_ids).on_start(sim,Clock().context(steps))
+        sim.finish();MMCIFTopologyWriter(out/'final.cif',inter_body_bonds=links,body_ids=body_ids).on_start(sim,Clock().context(steps))
         sim.save_restart(out/'restart.pt')
         np.savez_compressed(out/'final_state.npz',members=np.array(MEMBERS),q=torch.stack([b.state.q for b in system.bodies.values()]).cpu().numpy(),
             R=torch.stack([b.state.R for b in system.bodies.values()]).cpu().numpy(),c=torch.stack([b.state.c for b in system.bodies.values()]).cpu().numpy(),

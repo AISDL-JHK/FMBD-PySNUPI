@@ -32,7 +32,8 @@ from FMBD import (Body, BodyModel, BodyState, DynamicsOptions, FMBDSystem,
                   IntegratorOptions, OverdampedFMBDIntegrator, Simulation)
 from FMBD.interaction import DebyeHuckelInteraction
 from FMBD.protocol.base import SimulationContext
-from FMBD.observer.trajectory import PDBTopologyWriter, InterBodyBond
+from FMBD.observer.trajectory import InterBodyBond
+from FMBD.observer.structure import MMCIFTopologyWriter
 from FMBD.observer._live_dcd import LiveDCDFile, LiveDCDPublisher
 
 LEFT = np.array([0, 147, 294, 441, 588, 730])
@@ -319,7 +320,7 @@ class Assembly:
         self.last_publish_wall=0.
         self.event('start',config=cfg,restart=checkpoint is not None)
         self.snapshot('initial')
-        self.write_pdb(self.out/'system.pdb')
+        self.write_structure(self.out/'system.cif')
         self.save_checkpoint()
 
     def event(self,kind,**details):
@@ -764,13 +765,14 @@ class Assembly:
             system.add_body(f'u{i}',Body(model,BodyState(torch_tensor(self.q[i]),torch_tensor(self.R[i]),torch_tensor(self.c[i]))))
         system.reconstruct_all();return system
 
-    def write_pdb(self,path):
+    def write_structure(self,path):
         bonds=[]
         for i,a,j,b in self.bonds:
             aa=RIGHT if a=='R' else LEFT;bb=RIGHT if b=='R' else LEFT
             bonds += [InterBodyBond(f'u{i}',int(na),f'u{j}',int(nb)) for na,nb in zip(aa,bb)]
         sim=type('Output',(),{'system':self.output_system()})()
-        PDBTopologyWriter(path,inter_body_bonds=bonds).on_start(sim,None)
+        context=type('Context',(),{'environment':{'box_nm':self.cfg['box_nm']}})()
+        MMCIFTopologyWriter(path,inter_body_bonds=bonds).on_start(sim,context)
 
     def snapshot(self,phase):
         self.dcd.append(host(self.xyz).reshape(-1,3))
@@ -918,7 +920,7 @@ class Assembly:
             # A partial MC/FMBD state must never replace the last good restart
             # or be exported as a final trajectory frame/PDB at the old clock.
             actions=((lambda:self.snapshot('final'),
-                      lambda:self.write_pdb(self.out/'final_structure.pdb'),self.save_checkpoint)
+                      lambda:self.write_structure(self.out/'final_structure.cif'),self.save_checkpoint)
                      if state_consistent else ())
             for action in actions:
                 try:action()
