@@ -165,7 +165,8 @@ def branch(args):
     links=[]
     for i,a,j,b in manifest['bonds']:
         links.extend(InterBodyBond(f'u{i}',int(na),f'u{j}',int(nb)) for na,nb in zip(PORTS[a],PORTS[b]))
-    observers=[PDBTopologyWriter(out/'initial.pdb',inter_body_bonds=links),DCDTrajectoryWriter(out/'trajectory.dcd',every=200,publish_every=20)]
+    body_ids={f'u{i}':i for i in MEMBERS}
+    observers=[PDBTopologyWriter(out/'initial.pdb',inter_body_bonds=links,body_ids=body_ids),DCDTrajectoryWriter(out/'trajectory.dcd',every=200,publish_every=20)]
     sim=Simulation(system,Clock(),integrator,observers=observers,
         internal_force_model=None if provider is None else {name:provider for name in system.bodies})
     sim.initialize();q_initial=torch.stack([b.state.q for b in system.bodies.values()]).clone()
@@ -225,7 +226,7 @@ def branch(args):
                         write_json(out/'progress.json',dict(status='running',mode=args.mode,**row));sim.save_restart(out/'restart.pt')
                         print(json.dumps(dict(stage='progress',mode=args.mode,**row)),flush=True)
         torch.cuda.synchronize();elapsed=time.perf_counter()-start
-        sim.finish();PDBTopologyWriter(out/'final.pdb',inter_body_bonds=links).on_start(sim,Clock().context(steps))
+        sim.finish();PDBTopologyWriter(out/'final.pdb',inter_body_bonds=links,body_ids=body_ids).on_start(sim,Clock().context(steps))
         sim.save_restart(out/'restart.pt')
         np.savez_compressed(out/'final_state.npz',members=np.array(MEMBERS),q=torch.stack([b.state.q for b in system.bodies.values()]).cpu().numpy(),
             R=torch.stack([b.state.R for b in system.bodies.values()]).cpu().numpy(),c=torch.stack([b.state.c for b in system.bodies.values()]).cpu().numpy(),

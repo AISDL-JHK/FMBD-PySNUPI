@@ -8,8 +8,11 @@
 
 기본 모듈과 사용자 퍼텐셜은 Torch CPU/CUDA를 사용하며, CuPy 없이 import할 수
 있습니다. 현재 실험의 GPU 상주 패킷 구현은 별도의 선택적 호환 경로입니다.
-1차 API는 모든 몸체가 동일한 하나의 `BodyModel` 객체를 공유하고 NMA를 사용하며, residual OU는
-사용하지 않는 구성을 지원합니다. 몸체별 pose와 modal 상태는 독립적입니다.
+일반 `AssemblySimulation`은 서로 다른 `BodyModel`, 절점 수와 내부 모드 수를 가진
+몸체를 함께 처리합니다. 모든 몸체는 같은 Torch device와 부동소수 dtype을 사용하고,
+NMA 입력에 residual OU가 없어야 합니다. 몸체별 pose와 modal 상태는 독립적이며,
+강체 결합체의 이동도는 각 구성 몸체의 6×6 저항행렬로 계산합니다. 아래의 선택적
+최적화 campaign preset은 기존 단일 모델·6HB 구성으로 제한됩니다.
 
 ```python
 import torch
@@ -200,6 +203,15 @@ MC의 상호작용은 에너지에 따른 수락·거절로 반영하며, 힘에
 사항입니다.
 
 ## 출력과 재시작
+
+새로 생성하는 `system.pdb`와 최종 구조 PDB는 각 body를 숫자 SEGID로
+구분합니다. 기본 번호는 시스템 등록 순서의 `0, 1, 2, …`이며, 결합·강체화로
+클러스터 구성이 바뀌어도 개별 body 번호는 유지됩니다. 예를 들어 `segid 26`은
+27번째 등록 body입니다. chain 문자는 반복될 수 있으므로 body 선택에는
+SEGID를 사용하세요. `REMARK 950`에 이름·atom 범위 매핑이 있고, SNUPY helix
+정보가 있으면 `REMARK 951`에 보존됩니다. 이전 출력 파일을 다시 쓰거나 DCD
+atom 순서를 바꾸지는 않습니다. 개별 writer의 번호 지정과 기존 helix SEGID
+옵션은 [PDB/DCD 안내](quickstart_ko.md#5-pdbdcd-출력)를 참고하세요.
 
 궤적 기록과 뷰어용 DCD 게시는 분리됩니다. 모든 프레임은 기존 시점에
 append-only `.trajectory.dcd.stream`에 기록하고, 공개 `trajectory.dcd`는

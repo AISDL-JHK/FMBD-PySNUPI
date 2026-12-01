@@ -44,8 +44,9 @@ class AssemblySimulation:
     Energy-capable finite-range pair interactions can enter rigid MC outside
     their support. Unbounded, many-body, and force-only interactions retain
     their affected bodies in FMBD. No unsafe zero-energy approximation is made.
-    Input bodies must be dynamic, share one model, device and dtype, and use
-    NMA without residual OU. The supplied system remains the authoritative state.
+    Input bodies must be dynamic, share a device and floating dtype, and use
+    NMA without residual OU. Node/mode counts and body models may differ.
+    The supplied system remains the authoritative state.
     """
     def __init__(self, system: FMBDSystem, *, options: AssemblyOptions | None = None,
                  binding_sites=(), docking_rules=(), observers=(), output_dir=None,
@@ -59,13 +60,15 @@ class AssemblySimulation:
         if not system.bodies:
             raise ValueError('assembly requires at least one body')
         models = [b.model for b in system.bodies.values()]
-        if any(m is not models[0] for m in models):
-            raise ValueError('initial assembly API requires one shared BodyModel')
-        if models[0].n_respod_mode:
+        first = models[0].X
+        if not first.is_floating_point() or any(
+            m.X.device != first.device or m.X.dtype != first.dtype for m in models
+        ):
+            raise ValueError('assembly body models must share a device and floating dtype')
+        if any(m.n_respod_mode for m in models):
             raise ValueError('assembly reference backend currently supports NMA without OU')
         if any(not b.dynamic for b in system.bodies.values()):
             raise ValueError('assembly requires dynamic bodies')
-        first = models[0].X
         self.generator = torch.Generator(device=first.device).manual_seed(self.options.seed)
         self.integrator = integrator or OverdampedFMBDIntegrator(self.options.dt_fmbd_ps,
             IntegratorOptions(scheme='euler_brownian', internal_scheme='nma'), generator=self.generator)

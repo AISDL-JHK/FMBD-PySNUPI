@@ -90,6 +90,18 @@ accordingly. For Angstrom output, set `coordinate_scale=10.0` on **both**
 existing files are not converted by this change. The archived NumPy/CuPy backend
 retains its original output convention.
 
+PDB output assigns every body a unique **numeric SEGID** (columns 73–76),
+starting at `0` in body registration order. Use a selection such as `segid 26`
+in MDAnalysis or VMD; single-character chain IDs may repeat and are auxiliary.
+These labels identify individual bodies, including bodies joined in a cluster.
+To keep original IDs when exporting a subset, pass a complete mapping such as
+`PDBTopologyWriter(path, body_ids={"u2": 2, "u42": 42})`. IDs must be unique
+integers from 0 to 9999. `REMARK 950` records map IDs to body names and inclusive,
+one-based atom ranges. SNUPY helix IDs are retained in `REMARK 951` atom-range
+records; choose `segid_mode="helix"` to retain the former helix SEGIDs instead
+(blank for generic models). Atom order, residue information and DCD indexing
+are unchanged; existing output files are not rewritten.
+
 Process log records follow the DCD frame-saving interval (`every`), independently
 of the public DCD snapshot publication interval (`publish_every`). Simulation
 automatically aligns registered log writers and evaluates force/energy

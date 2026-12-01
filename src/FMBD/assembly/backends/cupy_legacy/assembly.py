@@ -759,7 +759,7 @@ class Assembly:
         for i in range(self.n):
             metadata=dict(self.model.metadata)
             if metadata.get('snupy_topology') is not None:
-                metadata['snupy_topology']={**metadata['snupy_topology'],'chain_id':chr(65+i)}
+                metadata['snupy_topology']={**metadata['snupy_topology'],'chain_id':chr(65+i%26)}
             model=replace(self.model,metadata=metadata)
             system.add_body(f'u{i}',Body(model,BodyState(torch_tensor(self.q[i]),torch_tensor(self.R[i]),torch_tensor(self.c[i]))))
         system.reconstruct_all();return system

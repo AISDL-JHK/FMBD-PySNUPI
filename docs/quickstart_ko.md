@@ -253,6 +253,23 @@ PDB는 시작 시 한 번 생성하며 각 body의 internal connectivity와 선�
 nm입니다. Å 출력이 필요하면 두 writer 모두 `coordinate_scale=10.0`으로
 설정합니다.
 
+각 body는 PDB의 SEGID 필드(73–76열)에 등록 순서대로 `0, 1, 2, …`의
+고유 숫자로 기록됩니다. 예를 들어 MDAnalysis나 VMD에서 `segid 26`으로
+해당 body만 선택할 수 있습니다. chain 문자는 반복될 수 있으므로 body를
+구분할 때는 SEGID를 사용합니다. 결합체를 이루어도 각 body의 번호는 유지됩니다.
+
+일부 body만 추출하면서 원래 번호를 유지하려면 전체 이름→번호 매핑을 지정합니다.
+
+```python
+PDBTopologyWriter("subset.pdb", body_ids={"u2": 2, "u42": 42})
+```
+
+번호는 중복 없는 0–9999의 정수여야 합니다. `REMARK 950`에는 body 번호·이름과
+1부터 시작하는 양끝 포함 atom 범위를, `REMARK 951`에는 SNUPY helix 번호와
+atom 범위를 저장합니다. 기존 helix SEGID가 필요하면 `segid_mode="helix"`를
+지정합니다(일반 모델의 SEGID는 공백). 좌표·atom 순서·residue 정보와 DCD 대응은
+유지하며, 이미 생성된 파일은 변경하지 않습니다.
+
 실시간 DCD는 `.<파일명>.stream`에 프레임을 기록하고, 완전한 기록의
 snapshot을 `trajectory.dcd`로 원자적으로 교체합니다. 프레임마다 기록
 파일을 flush하고 닫으므로 메모리에 전체 궤적을 누적하지 않습니다.

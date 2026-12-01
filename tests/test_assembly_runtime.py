@@ -281,6 +281,19 @@ def test_output_initial_checkpoint_and_final_time_table(tmp_path):
     assert (output/"final_structure.pdb").is_file()
 
 
+def test_pdb_body_ids_survive_docking_and_rigidification(tmp_path):
+    simulation = _bonding_simulation(three=True)
+    simulation.output_dir = tmp_path / "output"
+    simulation.run(end_us=40.0 / 1.e6)
+    assert simulation.stats["dockings"] == 1
+    assert ("a", "b") in simulation.clusters
+    assert not simulation.active
+    for name in ("system.pdb", "final_structure.pdb"):
+        atoms = [line for line in (simulation.output_dir / name).read_text().splitlines()
+                 if line.startswith("ATOM  ")]
+        assert [atom[72:76].strip() for atom in atoms] == ["0", "1", "2"]
+
+
 def test_output_rejects_any_nonempty_directory(tmp_path):
     output = tmp_path/"output"
     output.mkdir()

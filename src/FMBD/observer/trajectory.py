@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Integral
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import warnings
 
 import numpy as np
@@ -75,7 +76,7 @@ def _format_pdb_coordinate(value: float) -> str:
 
 
 def _snupy_segment_name(helix_id: int) -> str:
-    """Match SNUPY's PDB SEGID convention without repurposing it for bodies."""
+    """Match SNUPY's helix SEGID convention for the optional legacy mode."""
     helix_id = int(helix_id)
     return f"H{helix_id}" if helix_id < 1000 else f"C{helix_id - 1000}"
 
@@ -104,31 +105,81 @@ def _snupy_topology(body: Any) -> dict[str, Any] | None:
     return {**arrays, "chain_id": chain_id, "atom_name": str(topology.get("atom_name", "N")), "element": str(topology.get("element", "N"))}
 
 
+def _pdb_body_ids(names: Sequence[str], supplied: Mapping[str, int] | None) -> dict[str, int]:
+    """Resolve unique numeric labels that fit the four-character SEGID field."""
+    if supplied is None:
+        supplied = {name: index for index, name in enumerate(names)}
+    if set(supplied) != set(names):
+        raise ValueError("PDB body_ids must contain exactly the registered body names")
+    if any(isinstance(value, bool) or not isinstance(value, Integral)
+           or not 0 <= value <= 9999 for value in supplied.values()):
+        raise ValueError("PDB body_ids must be integers from 0 to 9999")
+    result = {name: int(supplied[name]) for name in names}
+    if len(set(result.values())) != len(result):
+        raise ValueError("PDB body_ids must be unique")
+    return result
+
+
+def _write_helix_mapping(handle, body_id: int, helix_ids: np.ndarray, first_atom: int) -> None:
+    """Preserve SNUPY helix IDs as runs of inclusive, one-based atom serials."""
+    if not len(helix_ids):
+        return
+    boundaries = np.r_[0, np.flatnonzero(helix_ids[1:] != helix_ids[:-1]) + 1, len(helix_ids)]
+    for start, stop in zip(boundaries[:-1], boundaries[1:]):
+        handle.write(
+            f"REMARK 951 FMBD HELIX BODY {body_id} ID {int(helix_ids[start])} "
+            f"ATOMS {first_atom + start} {first_atom + stop - 1}\n"
+        )
+
+
 @dataclass
 class PDBTopologyWriter:
-    """Write one PDB topology from the initial reconstructed geometry."""
+    """Write reconstructed geometry with a unique numeric SEGID per body.
+
+    Body IDs default to zero-based body registration order. Supply a complete
+    ``body_ids`` mapping to retain source IDs when exporting a subset. IDs must
+    be distinct integers in 0..9999, the four-character PDB SEGID capacity.
+    Chain characters are auxiliary and may repeat. SNUPY helix IDs are retained
+    in REMARK 951 atom-range records; ``segid_mode="helix"`` instead retains the
+    former H/C helix SEGIDs (blank for models without SNUPY topology).
+    """
 
     path: str | Path
     inter_body_bonds: Sequence[InterBodyBond] = field(default_factory=tuple)
     coordinate_scale: float = 1.0  # Internal and default output coordinates: nm.
+    body_ids: Mapping[str, int] | None = field(default=None, kw_only=True)
+    segid_mode: str = field(default="body", kw_only=True)
 
     def on_start(self, simulation: Any, context: Any) -> None:
+        if self.segid_mode not in ("body", "helix"):
+            raise ValueError("PDB segid_mode must be 'body' or 'helix'")
+        bodies = simulation.system.bodies
+        body_ids = _pdb_body_ids(tuple(bodies), self.body_ids)
+        topologies = {name: _snupy_topology(body) for name, body in bodies.items()}
+        if any(body.reconstruction is None for body in bodies.values()):
+            raise RuntimeError("system must be reconstructed before PDB output")
+        bonds = _combined_bonds(simulation.system, self.inter_body_bonds)
         path = Path(self.path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        bonds = _combined_bonds(simulation.system, self.inter_body_bonds)
         with path.open("w", encoding="utf-8", newline="\n") as handle:
             handle.write("REMARK   FMBD topology; coordinates are the initial reconstructed state\n")
             handle.write(f"REMARK   FMBD coordinates: internal nm multiplied by {self.coordinate_scale:g}\n")
+            handle.write(f"REMARK 950 FMBD SEGID MODE {self.segid_mode}\n")
             handle.write("REMARK 950 FMBD BODY CHAIN MAP\n")
-            for chain_index, (name, body) in enumerate(simulation.system.bodies.items()):
-                topology = _snupy_topology(body)
+            first_atom = 1
+            for chain_index, (name, body) in enumerate(bodies.items()):
+                topology = topologies[name]
                 chain = topology["chain_id"] if topology is not None else chr(ord("A") + chain_index % 26)
+                body_id = body_ids[name]
                 handle.write(f"REMARK 950 FMBD BODY CHAIN {chain:1s} {name}\n")
+                handle.write(f"REMARK 950 FMBD BODY ID {body_id} CHAIN {chain} ATOMS {first_atom} {first_atom + body.model.n_node - 1}\n")
+                handle.write(f"REMARK 950 FMBD BODY NAME {body_id} {name}\n")
+                if topology is not None:
+                    _write_helix_mapping(handle, body_id, topology["helix_id"], first_atom)
+                first_atom += body.model.n_node
             serial = 1
-            for chain_index, (name, body) in enumerate(simulation.system.bodies.items()):
-                if body.reconstruction is None:
-                    raise RuntimeError("system must be reconstructed before PDB output")
-                topology = _snupy_topology(body)
+            for chain_index, (name, body) in enumerate(bodies.items()):
+                topology = topologies[name]
                 chain = topology["chain_id"] if topology is not None else chr(ord("A") + chain_index % 26)
                 resname = name[:3].upper().ljust(3, "X")
                 xyz = body.reconstruction.x.detach().cpu().numpy() * self.coordinate_scale
@@ -145,6 +196,8 @@ class PDBTopologyWriter:
                         resid = int(topology["resid"][index])
                         segid = _snupy_segment_name(int(topology["helix_id"][index]))
                         element = topology["element"]
+                    if self.segid_mode == "body":
+                        segid = str(body_ids[name])
                     handle.write(
                         f"ATOM  {serial:5d} {record_atom:>4s} {record_resname[:3]:>3s} {chain}{resid:4d}    "
                         f"{x_field}{y_field}{z_field}{1.00:6.2f}{0.00:6.2f}      {segid:<4s}{element:>2s}\n"
