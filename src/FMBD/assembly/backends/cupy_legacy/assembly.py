@@ -282,6 +282,10 @@ class Assembly:
         self.t_ps=0.
         self.bonds=set();self.occupied=set();self.full_since={};self.release_since={}
         self.post_dock_relaxation={}
+        self.stable_docking=None
+        if 'stable_binding' in self.criteria:
+            from FMBD.assembly.stable_binding import StableBindingController
+            self.stable_docking=StableBindingController(self,self.criteria['stable_binding'])
         self.active=set();self.active_groups=[];self.clusters={}
         self.stats=dict(mc_sweeps=0,mc_attempts=0,mc_accepted=0,buffer_sweeps=0,
                         fpt_events=0,fmbd_steps=0,max_fmbd_groups=0,
@@ -496,6 +500,8 @@ class Assembly:
                 for _,row in sorted(self.post_dock_relaxation.items())]
 
     def ready_to_freeze(self,members):
+        if getattr(self,'stable_docking',None) is not None:
+            return self.stable_docking.ready_to_freeze(members)
         if self.relaxation_pending(members):return False
         bounds=cp.asarray(self.criteria['per_pair_upper_nm'])
         selected=set(members)
@@ -729,6 +735,8 @@ class Assembly:
         return True
 
     def detect_docking(self):
+        if getattr(self,'stable_docking',None) is not None:
+            return self.stable_docking.detect()
         # FMBD may physically separate a previously registered interface.
         # Its bookkeeping bond is released only after every matching distance
         # exceeds the zero-attraction range plus 2nm for a 10ns dwell.
@@ -839,6 +847,8 @@ class Assembly:
             d=dict(members=cl.members,radius=cl.radius,diffusion=cl.diffusion,mixing=cl.mixing)
             for key in ('C','R','offsets','orientations','nodes','B','D'):d[key]=host(getattr(cl,key))
             data['clusters'].append(d)
+        if getattr(self,'stable_docking',None) is not None:
+            data['stable_binding_state']=self.stable_docking.history.state_dict()
         path=self.out/'restart.pt';tmp=path.with_name(path.name+'.tmp')
         torch.save(data,tmp);os.replace(tmp,path)
         self._last_checkpoint_time_ps=float(self.t_ps)
@@ -872,6 +882,10 @@ class Assembly:
         # Legacy checkpoints have no pending hold; existing rigid bonds are not
         # relaxed retroactively. New checkpoints preserve physical deadlines.
         self.post_dock_relaxation=data.get('post_dock_relaxation',{})
+        if getattr(self,'stable_docking',None) is not None:
+            if 'stable_binding_state' not in data:
+                raise ValueError('Stable-binding checkpoint is missing rolling-window history')
+            self.stable_docking.history.load_state_dict(data['stable_binding_state'])
         for k in ('resident_enabled','resident_phase','resident_buffer_steps'):
             if k in data:setattr(self,k,data[k])
         if self.resident_phase==4 and (self.cfg['end_us'] is None or self.t_ps<float(self.cfg['end_us'])*1.e6):
@@ -916,8 +930,13 @@ class Assembly:
                     self.advance_mc(common_dt/1.e6)
                     self.advance_fmbd(common_dt)
                     self.t_ps+=common_dt
+                    if getattr(self,'stable_docking',None) is not None:
+                        # The next loop routes this committed state before
+                        # any further integration; do not duplicate that scan.
+                        self.detect_docking()
                     if self.epoch_steps-self.last_sample_steps>=500:
-                        self.detect_docking();self.route()
+                        if getattr(self,'stable_docking',None) is None:
+                            self.detect_docking();self.route()
                         self._advancing=False
                         self.snapshot('FMBD');self.last_sample_steps=self.epoch_steps
                     self._advancing=False

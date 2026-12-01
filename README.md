@@ -179,3 +179,15 @@ and configuration-dependent hydrodynamic formulations.
 The explicit-topology `AcceleratedAssemblySimulation` extends the latest GPU-resident
 cluster MC/FPT path to larger homogeneous bodies, including 7247-node 24HB units,
 with packed nonlinear FMBD callbacks. See [its scope and validation](docs/accelerated_assembly.md).
+
+Explicit-port campaigns may opt into `docking_criteria['stable_binding']` (0.4.1).
+This operational classifier combines short/near contact counts, fitted material
+port-frame tilt/roll, and **Morse-only** binding energy over a time-covered
+rolling window. The same predicate acquires and retains bonds and gates the
+FMBD-to-MC transition after `post_dock_relax_ns`; no all-pairs legacy bound is
+reapplied. A failed observed window releases its bond and cancels the pending
+hold. Unobserved MC gaps cannot count as dwell, and reactivated existing bonds
+must regain full observation coverage before freezing. Windows are checkpointed
+and policy changes are rejected on restart. Far-field MC/FPT, force parameters,
+time steps and the legacy all-pairs mode are unchanged. These are operational
+labels, not chemical binding-state or equilibrium guarantees.

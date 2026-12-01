@@ -221,8 +221,11 @@ def _validate_ports(ports, parameters, criteria):
         raise ValueError('Docking topology differs from ports')
     required = {'per_pair_upper_nm', 'binding_energy_upper_kBT', 'main_dwell_ns',
                 'native_pair_order', 'full_pairs_required'}
-    if not required <= set(criteria) or set(criteria) - required - {'schema_version', 'definition'}:
+    if not required <= set(criteria) or set(criteria) - required - {'schema_version', 'definition', 'stable_binding'}:
         raise ValueError('Explicit topology requires its own operational docking criteria')
+    if 'stable_binding' in criteria:
+        from .stable_binding import validate_stable_binding
+        validate_stable_binding(criteria['stable_binding'], h)
     compact_basin = deepcopy(basin)
     for key in ('binding_energy_upper_kBT', 'main_dwell_ns'):
         compact_basin[key] = criteria[key]
@@ -276,6 +279,8 @@ class CampaignAssemblySimulation:
                 mobility='full_6x6_sum_resistance_CoM',
                 FPT='trace_Dtt_isotropic_killed_survivors_separate_rotation',
                 buffer_diffusion='max_eigenvalue_Dtt'))
+            if docking_criteria and 'stable_binding' in docking_criteria:
+                requested['stable_binding_algorithm_sha256'] = _sha256(Path(__file__).with_name('stable_binding.py'))
             if not isinstance(_dynamics_signature, str) or not _dynamics_signature:
                 raise ValueError('Explicit accelerated topology requires a dynamics_signature')
         model_path = Path(model_path).expanduser().resolve()
