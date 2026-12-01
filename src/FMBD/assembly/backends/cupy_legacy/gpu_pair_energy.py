@@ -34,16 +34,16 @@ extern "C" __global__ void evaluate(
   for(int a=0;a<3;++a){double d=xb[3*j+a]+shift[a]-xa[3*i+a];d2+=d*d;}
   double d=sqrt(d2);minimum=fmin(minimum,d);
   if(energy && d<=p[2]){
-   bool eligible=true;for(int b=0;b<12;++b)
+   bool eligible=true;for(int b=0;b<BP;++b)
     if(allowed[b] && i==pairs[2*b] && j==pairs[2*b+1])eligible=false;
    if(eligible){double r=fmax(d,p[3]);
     value+=(p[4]*exp(-p[5]*r)/r-p[6]+p[7]*fmax(p[3]-d,0.))/p[8];}
   }
  }
- if(energy)for(int b=k0;b<12;b+=stride)if(allowed[b]){
+ if(energy)for(int b=k0;b<BP;b+=stride)if(allowed[b]){
   int i=pairs[2*b],j=pairs[2*b+1];double d2=0.;
   for(int a=0;a<3;++a){double d=xb[3*j+a]+shift[a]-xa[3*i+a];d2+=d*d;}
-  double d=sqrt(d2);const double* v=bind+4*(b%6);
+  double d=sqrt(d2);const double* v=bind+4*(b%HP);
   value-=log1p(p[9]*exp(-.5*(d-v[0])*(d-v[0]))*sw(d,4.,6.));
   double e=exp(-v[3]*(d-v[1]));value+=v[2]*(e*e-2.*e)*sw(d,1.,2.);
  }
@@ -78,7 +78,7 @@ extern "C" __global__ void certify(
  }
  __shared__ double a[256],b[256];__shared__ int capture;
  if(t==0)capture=0;__syncthreads();
- if(t<12 && allowed[t]){int i=pairs[2*t],j=pairs[2*t+1];
+ if(t<BP && allowed[t]){int i=pairs[2*t],j=pairs[2*t+1];
   for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;for(int q=0;q<3;++q){
    double d=(bb?nb:xb)[3*j+q]+shifts[2*aa+bb][q]-(aa?na:xa)[3*i+q];d2+=d*d;}
    if(d2<=(6.+1.e-8)*(6.+1.e-8))atomicExch(&capture,1);}}
@@ -92,7 +92,7 @@ extern "C" __global__ void certify(
 class FusedPairEnergy:
     def __init__(self, energy):
         self.e = energy
-        module = cp.RawModule(code=CUDA, options=('--std=c++11', '--fmad=false'))
+        module = cp.RawModule(code=f"#define HP {len(energy.pairs)//2}\n#define BP {len(energy.pairs)}\n"+CUDA, options=('--std=c++11', '--fmad=false'))
         self.kernel = module.get_function('evaluate')
         self.finish = module.get_function('finish')
         self.certify_kernel = module.get_function('certify')
@@ -115,7 +115,7 @@ class FusedPairEnergy:
                      (i, 'R', j, 'L') in w.bonds, (i, 'L', j, 'R') in w.bonds)
         key = i, j, signature
         if key not in self.allowed_cache:
-            mask = np.zeros(12, dtype=np.uint8)
+            mask = np.zeros(len(self.pairs), dtype=np.uint8)
             mask[self.e.allowed(i, j)] = 1
             self.allowed_cache[key] = cp.asarray(mask)
         return self.allowed_cache[key]
@@ -129,11 +129,14 @@ class FusedPairEnergy:
 
     def rebuild(self, i, j, override):
         xa, xb = self.e.geometry(i, j, override)
-        square = cp.sum((xa[:, None, :]-xb[None, :, :])**2, axis=2)
-        ia, ib = cp.nonzero(square <= self.e.radius**2)
+        from .gpu_neighbor_list import SparsePairBuilder
+        if not hasattr(self, '_builder'):self._builder=SparsePairBuilder()
+        ia,ib=self._builder.build(xa,xb)
         cached = cp.ascontiguousarray(ia), cp.ascontiguousarray(ib), xa.copy(), xb.copy()
-        self.e.cache[i, j] = cached
-        self.minima[i, j] = (id(cached[2]), id(cached[3]), float(cp.sqrt(square.min()).get()))
+        self.e.cache[i,j]=cached
+        distance=cp.linalg.norm(xa[ia]-xb[ib],axis=1)
+        minimum=float(distance.min().get()) if len(ia) else self.e.radius
+        self.minima[i,j]=(id(cached[2]),id(cached[3]),minimum)
         return cached
 
     def certify_zero(self, i, j, trial_c, trial_xyz):

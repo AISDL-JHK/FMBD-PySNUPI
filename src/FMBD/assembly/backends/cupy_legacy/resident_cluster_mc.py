@@ -38,7 +38,7 @@ __device__ int rcompact(const int* flags,int* output,int size){
  int at=offsets[tid];for(int k=begin;k<end;++k)if(flags[k])output[at++]=k;__syncthreads();return count;
 }
 struct RC {
- int n,m,g,E;double box;double* C;double* R;const double* B;const int* group;
+ int n,m,g,E,L;double box;double* C;double* R;const double* B;const int* group;
  const double* nodes;const double* offsets;const double* orient;const int* starts;const int* members;
  double* c;double* br;double* x;double* tc;double* tr;double* tx;double* bounds;double* tb;
  const int* bp;const unsigned char* allowed;const unsigned char* freeports;const double* bind;const double* p;
@@ -100,18 +100,19 @@ __device__ double rpair(RC& z,int i,int j,int moved,bool energy,double* minimum)
   double am=rmax(ma,z.scratch),bm=rmax(mb,z.scratch);
   if(tid==0)build=sqrt(am)+sqrt(bm)>2.;__syncthreads();}
  if(build&&moved<0){if(tid==0){*z.error=2;z.request[0]=i;z.request[1]=j;z.request[2]=slot;}__syncthreads();return RNAN;}
- int* list=z.lists+(long long)slot*z.m*z.m;
+ int* list=z.lists+(long long)slot*z.L;
  if(build){int count=0;for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)++count;
-  prefix[tid]=count;__syncthreads();if(tid==0){int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}z.counts[slot]=sum;}__syncthreads();
+  prefix[tid]=count;__syncthreads();if(tid==0){int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}z.counts[slot]=sum;if(sum>z.L){*z.error=3;z.request[0]=sum;}}__syncthreads();
+  if(*z.error)return RNAN;
   int pos=prefix[tid];for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)list[pos++]=k;
   for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}__syncthreads();}
  double value=0.,near=RINF;
- const unsigned char* allowed=z.allowed+12*(i*z.n+j);
+ const unsigned char* allowed=z.allowed+BP*(i*z.n+j);
  for(int k=tid;k<z.counts[slot];k+=RT){int pair=list[k],u=pair/z.m,v=pair%z.m;
   double d=sqrt(rdist(z,i,j,u,v,moved));near=fmin(near,d);
-  if(energy&&d<=z.p[0]){bool excluded=false;for(int b=0;b<12;++b)if(allowed[b]&&u==z.bp[2*b]&&v==z.bp[2*b+1])excluded=true;
+  if(energy&&d<=z.p[0]){bool excluded=false;for(int b=0;b<BP;++b)if(allowed[b]&&u==z.bp[2*b]&&v==z.bp[2*b+1])excluded=true;
    if(!excluded){double r=fmax(d,z.p[1]);value+=(z.p[2]*exp(-z.p[3]*r)/r-z.p[4]+z.p[5]*fmax(z.p[1]-d,0.))/z.p[6];}}}
- if(energy&&tid<12&&allowed[tid]){double d=sqrt(rdist(z,i,j,z.bp[2*tid],z.bp[2*tid+1],moved));const double* b=z.bind+4*(tid%6);
+ if(energy&&tid<BP&&allowed[tid]){double d=sqrt(rdist(z,i,j,z.bp[2*tid],z.bp[2*tid+1],moved));const double* b=z.bind+4*(tid%HP);
   value-=log1p(z.p[7]*exp(-.5*(d-b[0])*(d-b[0]))*rswitch(d,4.,6.));
   double e=exp(-b[3]*(d-b[1]));value+=b[2]*(e*e-2.*e)*rswitch(d,1.,2.);}
  double result=energy?rsum(value,z.scratch):0.;double md=rmin(near,z.scratch);
@@ -125,7 +126,7 @@ extern "C" __global__ void cluster_packet(
  const double* bind,const double* p,int* slots,int* counts,int* lists,double* refs,int* used,int* request,
  double* energies,double* proposed,double* lower,int* candidates,double* backup,
  double* trialC,double* trialR,int* pairflags,
- const double* noise,const double* keys,const double* logu,int K,int N,int M,int G,int E,
+ const double* noise,const double* keys,const double* logu,int K,int N,int M,int G,int E,int L,
  double box,double begin,double end,double output_at,double handoff,double fixed_h,int events,
  double* result,double* traces,int trace){
  int tid=threadIdx.x;
@@ -135,7 +136,7 @@ extern "C" __global__ void cluster_packet(
  __shared__ int current_valid[RG],trial_valid[RG];
  __shared__ int error,completed,attempts,accepted,buffer,reason,ncandidate,permutation[RG],interacting[RG],accept;
  if(tid==0){error=completed=attempts=accepted=buffer=reason=0;clock=begin;gap=minport=protection=RINF;stamp=clock64();for(int k=0;k<4;++k)cycles[k]=0;}
- RC z={N,M,G,E,box,C,R,B,group,nodes,offsets,orient,starts,members,c,br,x,tc,tr,tx,bounds,tb,bp,allowed,freeports,bind,p,slots,counts,lists,refs,used,&error,request,scratch,current_valid,trial_valid};
+ RC z={N,M,G,E,L,box,C,R,B,group,nodes,offsets,orient,starts,members,c,br,x,tc,tr,tx,bounds,tb,bp,allowed,freeports,bind,p,slots,counts,lists,refs,used,&error,request,scratch,current_valid,trial_valid};
  for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
  __syncthreads();
  for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
@@ -157,10 +158,10 @@ extern "C" __global__ void cluster_packet(
    for(int v=0;v<ncandidate;++v){int i=candidates[v]/N,j=candidates[v]%N;
     rpair_nodes(z,i,j,C,R,false);
     if(group[i]!=group[j]){double minimum;rpair(z,i,j,-1,false,&minimum);if(tid==0){gap=fmin(gap,minimum);if(!error)lower[i*N+j]=minimum;}__syncthreads();if(error)break;}
-    double d=RINF;if(tid<12&&freeports[12*(i*N+j)+tid])d=sqrt(rdist(z,i,j,bp[2*tid],bp[2*tid+1],-1));
+    double d=RINF;if(tid<BP&&freeports[BP*(i*N+j)+tid])d=sqrt(rdist(z,i,j,bp[2*tid],bp[2*tid+1],-1));
     double md=rmin(d,scratch);if(tid==0)minport=fmin(minport,md);__syncthreads();
    }
-   if(error){if(tid==0)reason=error==1?4:6;break;}
+   if(error){if(tid==0)reason=error==1?4:(error==3?8:6);break;}
    double near=RINF;
    for(int i=tid;i<G;i+=RT){double mine=RINF;if(G==1)mine=box*.25;
     else for(int j=0;j<G;++j)if(i!=j){double d2=0.;for(int q=0;q<3;++q){double d=C[3*i+q]-C[3*j+q];d-=box*nearbyint(d/box);d2+=d*d;}
@@ -171,7 +172,7 @@ extern "C" __global__ void cluster_packet(
   if(tid==0){if(clock>=end)reason=3;else if(clock>=output_at)reason=5;}__syncthreads();if(reason)break;
   if(tid==0){unsigned long long t=clock64();cycles[0]+=t-stamp;stamp=t;}__syncthreads();
   if(completed==K)break;
-  if(tid==0){h=fixed_h>0.?fixed_h:(gap<=8.5?1.e-5:fmin(.001,fmax(1.e-5,pow(.1*fmax(.05,gap-6.),2.)/(4.*154.4038628574113))));
+  if(tid==0){h=fixed_h>0.?fixed_h:(gap<=8.5?1.e-5:fmin(.001,fmax(1.e-5,pow(.1*fmax(.05,gap-6.),2.)/(4.*p[8]))));
    h=fmin(h,fmax(0.,(end-clock)/1.e6));if(h<=0.)reason=3;}
   __syncthreads();if(reason)break;
 
@@ -211,7 +212,7 @@ extern "C" __global__ void cluster_packet(
      double sh=-box*nearbyint(((bb?tc:c)[3*j+q]-(aa?tc:c)[3*i+q])/box);
      double d=(bb?tx:x)[3*(j*M+k)+q]+sh-x[3*(j*M+k)+q]-oldshift[q];db+=d*d;}mb=fmax(mb,db);}}
    double am=rmax(ma,scratch),bm=rmax(mb,scratch);double capture=0.;
-   if(tid<12&&allowed[12*(i*N+j)+tid])for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;for(int q=0;q<3;++q){
+   if(tid<BP&&allowed[BP*(i*N+j)+tid])for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;for(int q=0;q<3;++q){
     double sh=-box*nearbyint(((bb?tc:c)[3*j+q]-(aa?tc:c)[3*i+q])/box);
     double d=(bb?tx:x)[3*(j*M+bp[2*tid+1])+q]+sh-(aa?tx:x)[3*(i*M+bp[2*tid])+q];d2+=d*d;}capture=fmax(capture,d2<=(6.+1.e-8)*(6.+1.e-8)?1.:0.);}
    double cap=rmax(capture,scratch);
@@ -246,7 +247,7 @@ extern "C" __global__ void cluster_packet(
    for(int moved=0;moved<G;++moved)rnodes(z,moved,C+3*moved,R+9*moved,false);
    for(int k=tid;k<N*N;k+=RT)energies[k]=RNAN;
    for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
-   if(tid==0){attempts=saved_attempts;accepted=saved_accepted;reason=error==1?4:6;}__syncthreads();break;}
+   if(tid==0){attempts=saved_attempts;accepted=saved_accepted;reason=error==1?4:(error==3?8:6);}__syncthreads();break;}
   if(tid==0){unsigned long long t=clock64();cycles[3]+=t-stamp;stamp=t;}__syncthreads();
   if(tid==0){++completed;clock+=h*1.e6;buffer+=h>1.e-5;}
   __syncthreads();
@@ -273,7 +274,8 @@ class ResidentClusterMC:
         # RG-sized shared arrays need a larger bound for the 94-body cohort;
         # pair workspaces already use the actual dynamic body count.
         self.body_capacity=64 if world.n<=64 else 128
-        code=CUDA.replace('#define RG 64',f'#define RG {self.body_capacity}')
+        h=getattr(world,'port_size',6)
+        code=f'#define HP {h}\n#define BP {2*h}\n'+CUDA.replace('#define RG 64',f'#define RG {self.body_capacity}')
         self.module = cp.RawModule(code=pose_cuda+code, options=('--std=c++11', '--fmad=false'))
         self.kernel = self.module.get_function('cluster_packet')
         self.shared_memory_bytes=int(self.kernel.attributes['shared_size_bytes'])
@@ -301,17 +303,18 @@ class ResidentClusterMC:
         for cl in inactive:members.extend(cl.members);starts.append(len(members))
         self.starts, self.members = cp.asarray(starts, dtype=cp.int32), cp.asarray(members, dtype=cp.int32)
         self.cluster_radius = cp.asarray([cl.radius for cl in inactive])
-        allowed = np.zeros((n, n, 12), dtype=np.uint8)
+        allowed = np.zeros((n, n, len(w.energy.pairs)), dtype=np.uint8)
         free = np.zeros_like(allowed)
         for i in range(n):
             for j in range(i+1,n):
                 allowed[i,j,w.energy.allowed(i,j)] = 1
-                for port, _, _ in w.eligible_ports(i,j):free[i,j,port*6:(port+1)*6] = 1
+                for port, _, _ in w.eligible_ports(i,j):free[i,j,port*getattr(w,"port_size",6):(port+1)*getattr(w,"port_size",6)] = 1
         self.allowed, self.free = cp.asarray(allowed), cp.asarray(free)
         self.bp = w.energy.pairs.astype(cp.int32)
         self.bind = cp.stack((w.energy.rest,w.energy.dock_rest,w.energy.depth,w.energy.alpha),axis=1)
         self.params = cp.asarray([w.energy.cutoff,w.energy.rmin,w.energy.prefactor,w.energy.kappa,
-                                  w.energy.shift,w.energy.cap,.013806504*300.,math.expm1(8.)])
+                                  w.energy.shift,w.energy.cap,.013806504*300.,math.expm1(8.),
+                                  w.mc_diffusion_bound() if hasattr(w,"mc_diffusion_bound") else 154.4038628574113])
         self.slots = cp.full((n,n),-1,dtype=cp.int32)
         self.used = cp.zeros(1,dtype=cp.int32)
         self.energies = cp.full((n,n),cp.nan,dtype=cp.float64)
@@ -326,6 +329,7 @@ class ResidentClusterMC:
         self.bounds,self.tb = cp.empty(n),cp.empty(n)
         self.result = cp.empty(18)
         self.request=cp.zeros(3,dtype=cp.int32)
+        self.list_stride=min(m*m, max(4096,m*64))
         self.allocate(max(1,min(16,n*(n-1)//2)), preserve=False)
         self.signature = engine.signature
         self.counters['layout_rebuilds'] += 1
@@ -338,14 +342,21 @@ class ResidentClusterMC:
     def allocate(self, capacity, preserve=True):
         m = self.w.model.n_node
         counts = cp.empty(capacity,dtype=cp.int32)
-        lists = cp.empty((capacity,m*m),dtype=cp.int32)
+        lists = cp.empty((capacity,self.list_stride),dtype=cp.int32)
         refs = cp.empty((capacity,6*m),dtype=cp.float64)
         if preserve and hasattr(self,'lists') and self.signature is not None:
             counts[:self.capacity] = self.counts
-            lists[:self.capacity] = self.lists
+            lists[:self.capacity,:self.lists.shape[1]] = self.lists
             refs[:self.capacity] = self.refs
         self.counts,self.lists,self.refs = counts,lists,refs
         self.capacity = capacity
+
+    def resize_lists(self, required):
+        required=int(required)
+        if required<=self.list_stride:return
+        self.list_stride=min(self.w.model.n_node**2,max(required,self.list_stride*2))
+        self.allocate(self.capacity)
+        self.counters['list_capacity_retries']=self.counters.get('list_capacity_retries',0)+1
 
     def run_tape(self, noise, keys, uniform, *, end_ps=math.inf, output_at=math.inf,
                  fixed_h=0., events=True, trace=False):
@@ -370,7 +381,7 @@ class ResidentClusterMC:
                 self.free,self.bind,self.params,self.slots,self.counts,self.lists,self.refs,self.used,self.request,
                 self.energies,self.proposed,self.lower,self.candidates,self.backup,self.trialC,self.trialR,self.pairflags,
                 noise[used_steps:],keys[used_steps:],logu[used_steps:],np.int32(K-used_steps),np.int32(n),
-                np.int32(m),np.int32(g),np.int32(self.capacity),np.float64(w.box),np.float64(total['time_ps']),
+                np.int32(m),np.int32(g),np.int32(self.capacity),np.int32(self.list_stride),np.float64(w.box),np.float64(total['time_ps']),
                 np.float64(end_ps),np.float64(output_at),np.float64(w.cfg['handoff_nm']),np.float64(fixed_h),
                 np.int32(events),self.result,traces[used_steps:] if trace else traces,np.int32(trace)))
             out=cp.asnumpy(self.result)
@@ -378,6 +389,8 @@ class ResidentClusterMC:
             total['attempts']+=int(out[3]);total['accepted']+=int(out[4]);total['buffer']+=int(out[5])
             total['stage_cycles']=out[11:15].tolist()
             total['gap']=float(out[6]);total['minimum_binding']=float(out[7]);total['protection_radius']=float(out[8])
+            if total['reason']==8:
+                self.resize_lists(int(out[15]));continue
             if total['reason']==6:
                 i,j,slot=map(int,out[15:18])
                 # Dense neighbor discovery uses all SMs between packets. The

@@ -347,3 +347,10 @@ python -m pytest tests -q -p no:cacheprovider -k "not cuda and not gpu"
 DCD/PDB/restart 저장과 재개도 별도로 확인했습니다. 호환 백엔드의 CUDA 수식
 문자열은 원본과 해시 비교했습니다. 실행 중인 연구 시뮬레이션을 유지하기 위해
 이번 통합 검증에서는 GPU 커널 실행·동일 구간 성능 비교를 수행하지 않았습니다.
+
+
+## 명시적 24HB 토폴로지의 최신 GPU 상주 경로
+
+0.4부터 `AcceleratedAssemblySimulation`은 실제 끝단 절점 순서와 내부력 factory를 받습니다.
+7247-node/24-pair 유닛에 64-sweep resident MC와 cached-radius FPT를 적용할 수 있습니다.
+[API·가정·검증](accelerated_assembly.md)을 참고하세요. 기존 882-node 전용 프리셋은 별도로 유지합니다.

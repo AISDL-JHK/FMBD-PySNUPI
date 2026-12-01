@@ -11,11 +11,11 @@ from .state import RigidCluster, make_cluster
 __all__ = ['AssemblyOptions','BindingSite','DockingRule','PotentialInteraction',
            'PotentialGeometry','MorsePairPotential','AssemblySimulation',
            'AssemblyStepResult','RigidCluster','make_cluster',
-           'CampaignAssemblySimulation','initialize_campaign_cuda','campaign_preset']
+           'AcceleratedAssemblySimulation','CampaignAssemblySimulation','initialize_campaign_cuda','campaign_preset']
 
 
 def __getattr__(name):
-    if name in ('CampaignAssemblySimulation','initialize_campaign_cuda','campaign_preset'):
+    if name in ('AcceleratedAssemblySimulation','CampaignAssemblySimulation','initialize_campaign_cuda','campaign_preset'):
         from . import campaign
         return getattr(campaign,name)
     raise AttributeError(name)

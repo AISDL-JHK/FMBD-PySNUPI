@@ -170,7 +170,7 @@ def _cuda_constants(path):
     return result
 
 
-def test_all_packaged_cuda_source_strings_match_frozen_original_hashes():
+def test_all_packaged_cuda_source_strings_match_versioned_hashes():
     from FMBD.assembly.backends.cupy_legacy.source_manifest import CUDA_CONSTANT_SHA256
     actual = {path.name: constants for path in BACKEND.glob('*.py')
               if (constants := _cuda_constants(path))}

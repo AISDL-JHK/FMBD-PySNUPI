@@ -76,9 +76,9 @@ original_run = Assembly.run
 
 
 @wraps(original_run)
-def timed_run(self):
+def timed_run(self, **kwargs):
     try:
-        return original_run(self)
+        return original_run(self, **kwargs)
     finally:
         _safe_save_timings(self, final=True)
 

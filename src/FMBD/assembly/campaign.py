@@ -177,6 +177,63 @@ def _validate_config(config):
     config['actual_concentration_nM'] = config['n_units'] / (6.02214076e23 * config['box_nm'] ** 3 * 1.e-24) * 1.e9
 
 
+def _validate_ports(ports, parameters, criteria):
+    """Validate an explicit homogeneous two-port topology, without six-HB data."""
+    if set(ports) != {'left', 'right'}:
+        raise ValueError('ports must contain left and right node-index lists')
+    left, right = ports['left'], ports['right']
+    if not 1 <= len(left) <= 128 or len(left) != len(right):
+        raise ValueError('Each port requires the same 1..128 corresponding nodes')
+    for ids in (left, right):
+        if any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError('Port node indices must be unique nonnegative integers')
+    if set(left) & set(right):
+        raise ValueError('Left and right ports must use distinct nodes')
+    h = len(left)
+    # Reuse the proven finite-support CUDA law. Only topology/rest lengths and
+    # operational docking distances change, not its screening or force law.
+    reference, basin = campaign_preset()
+    expected = [["unit_A", r, "unit_B", l] for r, l in zip(right, left)]
+    expected += [["unit_B", r, "unit_A", l] for r, l in zip(right, left)]
+    if parameters['binding']['pairs'] != expected:
+        raise ValueError('Binding pairs must match the supplied right/left port order')
+    compact = deepcopy(parameters)
+    compact['binding']['pairs'] = reference['binding']['pairs']
+    compact['DH']['excluded_pairs'] = reference['DH']['excluded_pairs']
+    for obj, old, keys in ((compact['binding'], parameters['binding'], ('rest_distance_nm',)),
+                          (compact['binding']['docking'], parameters['binding']['docking'],
+                           ('rest_distance_nm', 'depth_kbt', 'inverse_range_nm'))):
+        for key in keys:
+            values = old[key]
+            if len(values) != 2*h or values[:h] != values[h:]:
+                raise ValueError(f'{key} requires matching parameters for both {h}-node ports')
+            if any(not math.isfinite(float(v)) or float(v) <= 0 for v in values):
+                raise ValueError(f'{key} must be finite and positive')
+            obj[key] = [values[0]]*12
+    native = list(map(list, zip(right, left)))
+    excluded = sorted(native + [p[::-1] for p in native])
+    if sorted(parameters['DH']['excluded_pairs']) != excluded:
+        raise ValueError('DH exclusions must be exactly the compatible port pairs')
+    bounds = criteria['per_pair_upper_nm']
+    if len(bounds) != h or any(not math.isfinite(float(v)) or float(v) <= 0 for v in bounds):
+        raise ValueError('Docking requires one positive bound per port pair')
+    if criteria['native_pair_order'] != native or criteria['full_pairs_required'] != h:
+        raise ValueError('Docking topology differs from ports')
+    required = {'per_pair_upper_nm', 'binding_energy_upper_kBT', 'main_dwell_ns',
+                'native_pair_order', 'full_pairs_required'}
+    if not required <= set(criteria) or set(criteria) - required - {'schema_version', 'definition'}:
+        raise ValueError('Explicit topology requires its own operational docking criteria')
+    compact_basin = deepcopy(basin)
+    for key in ('binding_energy_upper_kBT', 'main_dwell_ns'):
+        compact_basin[key] = criteria[key]
+    # A geometric/dwell-only basin (e.g. the 24HB reference) adds no energy
+    # threshold. The frozen six-HB preset still requires its finite threshold.
+    if compact_basin['binding_energy_upper_kBT'] is None:
+        compact_basin['binding_energy_upper_kBT'] = 0.
+    compact_basin['per_pair_upper_nm'] = [bounds[0]]*6
+    _validate_preset(compact, compact_basin)
+
+
 def _load_checkpoint(path):
     # Import occurs only after an explicit trusted-local checkpoint request.
     # Legacy .pt files contain Python/NumPy objects and require this mode.
@@ -207,8 +264,20 @@ class CampaignAssemblySimulation:
 
     def __init__(self, model_path, output_dir, *, config: Mapping[str, Any] | None = None,
                  initial=None, checkpoint=None, interaction_parameters=None,
-                 docking_criteria=None, runtime_options=None, timings=True):
+                 docking_criteria=None, runtime_options=None, timings=True,
+                 _ports=None, _flexible_setup=None, _dynamics_signature=None):
         requested = dict(config or {})
+        if _ports is not None:
+            requested['ports'] = deepcopy(_ports)
+            requested['dynamics_signature'] = _dynamics_signature
+            from .backends.cupy_legacy.source_manifest import CUDA_CONSTANT_SHA256
+            requested['accelerated_algorithm_signature'] = _json_sha256(dict(
+                version='explicit_ports_resident_v1', kernels=CUDA_CONSTANT_SHA256,
+                mobility='full_6x6_sum_resistance_CoM',
+                FPT='trace_Dtt_isotropic_killed_survivors_separate_rotation',
+                buffer_diffusion='max_eigenvalue_Dtt'))
+            if not isinstance(_dynamics_signature, str) or not _dynamics_signature:
+                raise ValueError('Explicit accelerated topology requires a dynamics_signature')
         model_path = Path(model_path).expanduser().resolve()
         output_dir = Path(output_dir).expanduser().resolve()
         if not model_path.is_file():
@@ -240,6 +309,7 @@ class CampaignAssemblySimulation:
         resolved['model_sha256'] = _sha256(model_path)
         _validate_config(resolved)
         parameters, criteria = campaign_preset()
+        if _ports is not None:criteria = {}
         saved_parameters = resolved.get('interaction_parameters')
         saved_criteria = resolved.get('docking_criteria')
         parameters = _merge(parameters, saved_parameters)
@@ -251,12 +321,18 @@ class CampaignAssemblySimulation:
                 raise ValueError('Restart docking criteria cannot change')
         parameters = _merge(parameters, interaction_parameters)
         criteria = _merge(criteria, docking_criteria)
-        _validate_preset(parameters, criteria)
+        if _ports is None:
+            if 'ports' in resolved:
+                raise ValueError('Use AcceleratedAssemblySimulation with explicit ports and dynamics for this checkpoint')
+            _validate_preset(parameters, criteria)
+        else:
+            _validate_ports(_ports, parameters, criteria)
         resolved['interaction_parameters'] = parameters
         resolved['docking_criteria'] = criteria
         resolved['interaction_parameters_sha256'] = _json_sha256(parameters)
         resolved['docking_criteria_sha256'] = _json_sha256(criteria)
-        resolved['assembly_checkpoint_schema'] = 'fmbd_cupy_campaign_v1'
+        resolved['assembly_checkpoint_schema'] = ('fmbd_cupy_explicit_ports_v1' if _ports
+                                                   else 'fmbd_cupy_campaign_v1')
         if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
             raise FileExistsError(f'Use a new or empty assembly output directory: {output_dir}')
         if checkpoint is not None and checkpoint.parent == output_dir:
@@ -275,16 +351,17 @@ class CampaignAssemblySimulation:
             raise
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / 'config.json').write_text(json.dumps(resolved, indent=2, allow_nan=False), encoding='utf-8')
-        from .backends.cupy_legacy.source_manifest import SOURCE_SHA256
-        provenance = dict(backend='FMBD.assembly.campaign', preset='six_helix_capture_morse_dh',
-                          source_snapshot_sha256=SOURCE_SHA256, model_sha256=resolved['model_sha256'],
+        from .backends.cupy_legacy.source_manifest import SOURCE_SHA256, CUDA_CONSTANT_SHA256
+        provenance = dict(backend='FMBD.assembly.campaign',
+                          preset=('explicit_ports_capture_morse_dh' if _ports else 'six_helix_capture_morse_dh'),
+                          source_snapshot_sha256=SOURCE_SHA256, current_cuda_constants_sha256=CUDA_CONSTANT_SHA256, model_sha256=resolved['model_sha256'],
                           parent_restart=str(checkpoint) if checkpoint is not None else None,
                           parent_restart_sha256=_sha256(checkpoint) if checkpoint is not None else None,
                           exact_rng_replay_requires='matching CuPy/CUDA runtime and GPU RNG backend',
                           legacy_calibration_assumed=(saved is not None and 'interaction_parameters' not in saved['config']))
         (output_dir / 'provenance.json').write_text(json.dumps(provenance, indent=2), encoding='utf-8')
-        self._world = Assembly(resolved, output_dir, initial=initial, checkpoint=checkpoint,
-                               parameters=parameters, criteria=criteria)
+        self._world = Assembly(resolved, output_dir, initial=({k: saved[k] for k in ("q","R","c")} if saved is not None else initial), checkpoint=checkpoint,
+                               parameters=parameters, criteria=criteria, flexible_setup=_flexible_setup)
         self.output_dir = output_dir
         self._ran = False
         if saved is not None:
@@ -327,12 +404,15 @@ class CampaignAssemblySimulation:
     def stats(self):
         return deepcopy(self._world.stats)
 
-    def run(self):
+    def run(self, *, max_intervals=None):
         """Advance once to a physical-time/wall-time/explicit stop condition."""
         if self._ran:
             raise RuntimeError('This simulation has already run; construct a new checkpoint continuation')
+        if max_intervals is not None and (isinstance(max_intervals, bool) or
+                not isinstance(max_intervals, int) or max_intervals < 0):
+            raise ValueError('max_intervals must be a nonnegative integer or None')
         self._ran = True
-        return self._world.run()
+        return self._world.run(max_intervals=max_intervals)
 
     def save_checkpoint(self):
         """Persist current state without advancing the physical clock."""
@@ -353,3 +433,27 @@ class CampaignAssemblySimulation:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
+
+
+class AcceleratedAssemblySimulation(CampaignAssemblySimulation):
+    """GPU-resident MC/FPT for identical flexible bodies with explicit ports.
+
+    ``ports={'left': [...], 'right': [...]}`` supplies corresponding physical
+    nodes (1..128 per end). Capture/Morse/DH retains the validated finite-support
+    law; no legacy body geometry or mobility is substituted. ``flexible_setup``
+    is called with ``(world, system)`` after all active bodies are added. It may
+    add batched interactions and returns an internal-force provider mapping;
+    omit it for linear ROM and the built-in interactions. Its interactions must
+    equal the supplied MC energy law. ``dynamics_signature`` identifies that
+    implementation and constitutive inputs and must match on restart.
+
+    Far FPT retains the archived isotropic center-of-mobility approximation
+    (trace(Dtt)/3), killed-kernel survivors and separate rotational walk/mixing.
+    It is not an exact anisotropic six-dimensional first-passage solver.
+    """
+
+    def __init__(self, model_path, output_dir, *, ports, dynamics_signature,
+                 flexible_setup=None, **kwargs):
+        super().__init__(model_path, output_dir, _ports=ports,
+                         _flexible_setup=flexible_setup,
+                         _dynamics_signature=dynamics_signature, **kwargs)

@@ -162,15 +162,15 @@ class PairEnergy:
         self.shift = ref._dh_cutoff_energy_pN_nm
         self.radius = 10.5  # 8.5 nm exit plus 2 nm Verlet skin
         self.skin = 2.
-        self.rest = cp.asarray(world.parameters['binding']['rest_distance_nm'][:6])
+        self.rest = cp.asarray(world.parameters['binding']['rest_distance_nm'][:world.port_size])
         dock = world.parameters['binding']['docking']
-        self.dock_rest = cp.asarray(dock['rest_distance_nm'][:6])
-        self.depth = cp.asarray(dock['depth_kbt'][:6])
-        self.alpha = cp.asarray(dock['inverse_range_nm'][:6])
-        self.pairs = cp.asarray(ALL_PAIRS)
+        self.dock_rest = cp.asarray(dock['rest_distance_nm'][:world.port_size])
+        self.depth = cp.asarray(dock['depth_kbt'][:world.port_size])
+        self.alpha = cp.asarray(dock['inverse_range_nm'][:world.port_size])
+        self.pairs = cp.asarray(world.all_pairs)
 
     def binding(self, d, helix=None):
-        h = cp.arange(6) if helix is None else helix
+        h = cp.arange(self.w.port_size) if helix is None else helix
         value = -cp.log1p(math.expm1(8.) * cp.exp(-.5*(d-self.rest[h])**2)*switch(d,4.,6.))
         e = cp.exp(-self.alpha[h]*(d-self.dock_rest[h]))
         return value + self.depth[h]*(e*e-2.*e)*switch(d,1.,2.)
@@ -180,7 +180,7 @@ class PairEnergy:
         for port, (a, b) in enumerate((('R','L'), ('L','R'))):
             edge = (i, a, j, b)
             if edge in self.w.bonds or ((i,a) not in self.w.occupied and (j,b) not in self.w.occupied):
-                result.extend(range(port*6,(port+1)*6))
+                result.extend(range(port*self.w.port_size,(port+1)*self.w.port_size))
         return np.asarray(result, dtype=int)
 
     def geometry(self, i, j, override=None):
@@ -245,7 +245,7 @@ class ClockProtocol:
 
 
 class Assembly:
-    def __init__(self, cfg, out, initial=None, checkpoint=None, *, parameters, criteria):
+    def __init__(self, cfg, out, initial=None, checkpoint=None, *, parameters, criteria, flexible_setup=None):
         cfg={**cfg,'post_dock_relax_ns':float(cfg.get('post_dock_relax_ns',200.))}
         if not math.isfinite(cfg['post_dock_relax_ns']) or cfg['post_dock_relax_ns']<0.:
             raise ValueError('post_dock_relax_ns must be finite and nonnegative')
@@ -259,6 +259,12 @@ class Assembly:
         self.n = int(cfg['n_units'])
         self.parameters=parameters
         self.criteria=criteria
+        self.flexible_setup=flexible_setup
+        ports=cfg.get("ports", dict(left=LEFT.tolist(),right=RIGHT.tolist()))
+        self.left=np.asarray(ports["left"],dtype=np.int64)
+        self.right=np.asarray(ports["right"],dtype=np.int64)
+        self.port_size=len(self.left)
+        self.all_pairs=np.vstack((np.column_stack((self.right,self.left)),np.column_stack((self.left,self.right))))
         self.device = int(cfg.get('device',0))
         cp.cuda.Device(self.device).use()
         torch.cuda.set_device(self.device)
@@ -266,8 +272,10 @@ class Assembly:
         self.stream = cp.cuda.ExternalStream(torch.cuda.current_stream().cuda_stream)
         self.stream.use()
         base=BodyModel.from_fmbd_data(cfg['model'],device=f'cuda:{self.device}',dtype=torch.float64)
-        if base.n_node != 882:
+        if 'ports' not in cfg and base.n_node != 882:
             raise ValueError('The accelerated six-helix preset requires the 882-node body model')
+        if self.all_pairs.min()<0 or self.all_pairs.max()>=base.n_node:
+            raise ValueError("Port index outside the supplied body model")
         self.model=replace(base,respod_psi=None,respod_ou_rho=None,respod_ou_sigma=None,closure_dt_ps=None)
         self.X=cupy_tensor(self.model.X)
         self.phi=cupy_tensor(self.model.phi_pos).reshape(self.model.n_node*3,self.model.n_mode)
@@ -280,10 +288,12 @@ class Assembly:
                         mc_sweeps_while_fmbd=0,rigidifications=0,reactivations=0)
         self.epoch_steps=0;self.last_sample_steps=0;self.next_mc_output_ps=0.
         self.sim=None;self.membership=None;self.trial_step=0
-        self.resident=None;self.resident_enabled=True;self.resident_phase=0
+        self.resident=None;self.resident_enabled=('ports' not in cfg);self.resident_phase=0
         self.resident_buffer_steps=0
         self.rng=ReplayableGPUGenerator(int(cfg['seed']))
         self.torch_rng=torch.Generator(device=f'cuda:{self.device}').manual_seed(int(cfg['seed'])+1)
+        if initial is None and 'ports' in cfg:
+            raise ValueError('Explicit topology requires a validated initial q/R/c state')
         if initial is None:
             from scipy.spatial.transform import Rotation
             r=np.random.default_rng(int(cfg['seed']))
@@ -296,6 +306,13 @@ class Assembly:
         self.c=cp.asarray(initial['c'],dtype=cp.float64).copy()
         self.R=cp.asarray(initial['R'],dtype=cp.float64).copy()
         self.q=cp.asarray(initial['q'],dtype=cp.float64).copy()
+        if self.c.shape!=(self.n,3) or self.R.shape!=(self.n,3,3) or self.q.shape!=(self.n,self.model.n_mode):
+            raise ValueError('Initial q/R/c dimensions differ from the body model/count')
+        if not all(bool(cp.isfinite(x).all().get()) for x in (self.c,self.R,self.q)):
+            raise ValueError('Initial state must be finite')
+        if (float(cp.abs(self.R@self.R.transpose(0,2,1)-cp.eye(3)).max().get())>1.e-8 or
+                bool(cp.any(cp.linalg.det(self.R)<=0.).get())):
+            raise ValueError('Initial rotations must belong to SO(3)')
         self.y=self.X[None]+(self.q@self.phi.T).reshape(self.n,self.model.n_node,3)
         self.xyz=cp.einsum('nij,nkj->nki',self.R,self.y)+self.c[:,None]
         self.body_radii=cp.linalg.norm(self.y,axis=2).max(axis=1)
@@ -313,7 +330,7 @@ class Assembly:
         self.frames=(self.out/'frame_times.csv').open('w',encoding='utf-8',newline='',buffering=1)
         self.frame_csv=csv.writer(self.frames)
         self.frame_csv.writerow(['frame','time_ps','time_us','phase','active_groups','n_clusters','wall_time'])
-        self.dcd=LiveDCDFile(self.out/'trajectory.dcd',self.n*self.model.n_node,2500.)
+        self.dcd=LiveDCDFile(self.out/'trajectory.dcd',self.n*self.model.n_node,self.box)
         self._dcd_publisher=LiveDCDPublisher(self.dcd,
             min_interval_s=self.cfg.get('dcd_publish_min_interval_s',60.),
             copy_budget_fraction=self.cfg.get('dcd_copy_budget_fraction',.05))
@@ -407,7 +424,7 @@ class Assembly:
                 if dnode<=guard:edges.append((owner[i],owner[j]))
             lengths=host(self.energy.distances(i,j))
             for port,a,b in self.eligible_ports(i,j):
-                d=lengths[port*6:(port+1)*6]
+                d=lengths[port*self.port_size:(port+1)*self.port_size]
                 details.append((i,j,port,a,b,d))
                 if float(d.min())<=self.cfg['handoff_nm']:
                     triggers.append((owner[i],owner[j]))
@@ -485,8 +502,10 @@ class Assembly:
         for i,a,j,b in self.bonds:
             if i not in selected or j not in selected:continue
             port=0 if a=='R' else 1
-            d=self.energy.distances(i,j)[port*6:(port+1)*6]
-            good=cp.all(d<=bounds) & (self.energy.binding(d).sum()<=self.criteria['binding_energy_upper_kBT'])
+            d=self.energy.distances(i,j)[port*self.port_size:(port+1)*self.port_size]
+            good=cp.all(d<=bounds)
+            if self.criteria['binding_energy_upper_kBT'] is not None:
+                good=good & (self.energy.binding(d).sum()<=self.criteria['binding_energy_upper_kBT'])
             if not bool(good.get()):return False
         return True
 
@@ -499,26 +518,30 @@ class Assembly:
                      R=torch_tensor(self.R[i].copy()),c=torch_tensor(self.c[i].copy())),
                      dynamics=DynamicsOptions(pose_brownian=True,modal_brownian=True))
             system.add_body(f'u{i}',body)
-        rows=[];rest=[];dockrest=[];depth=[];alpha=[]
-        for group in self.active_groups:
-            for ii,i in enumerate(group):
-                for j in group[ii+1:]:
-                    allowed=self.energy.allowed(i,j)
-                    for p in allowed:
-                        a,b=ALL_PAIRS[p];h=p%6
-                        rows.append((f'u{i}',int(a),f'u{j}',int(b)))
-                        rest.append(self.parameters['binding']['rest_distance_nm'][h])
-                        dock=self.parameters['binding']['docking']
-                        dockrest.append(dock['rest_distance_nm'][h]);depth.append(dock['depth_kbt'][h]);alpha.append(dock['inverse_range_nm'][h])
-                    excluded=ALL_PAIRS[allowed].tolist()
-                    system.add_interaction(DebyeHuckelInteraction(f'u{i}',f'u{j}',charge=.7,
-                        temperature=300.,rebuild_check_every=1,excluded_pairs=excluded,name=f'DH_{i}_{j}'))
-        if rows:
-            system.add_interaction(CalibratedCaptureInteraction(rows,rest_distance_nm=rest,
-                depth_kbt=8.,width_nm=1.,temperature=300.,switch_on_nm=4.,cutoff_nm=6.,
-                docking=DockingMorseParameters(dockrest,depth,alpha,1.,2.)))
+        internal_force=None
+        if self.flexible_setup is not None:
+            internal_force=self.flexible_setup(self,system)
+        else:
+            rows=[];rest=[];dockrest=[];depth=[];alpha=[]
+            for group in self.active_groups:
+                for ii,i in enumerate(group):
+                    for j in group[ii+1:]:
+                        allowed=self.energy.allowed(i,j)
+                        for p in allowed:
+                            a,b=self.all_pairs[p];h=p%self.port_size
+                            rows.append((f'u{i}',int(a),f'u{j}',int(b)))
+                            rest.append(self.parameters['binding']['rest_distance_nm'][h])
+                            dock=self.parameters['binding']['docking']
+                            dockrest.append(dock['rest_distance_nm'][h]);depth.append(dock['depth_kbt'][h]);alpha.append(dock['inverse_range_nm'][h])
+                        excluded=self.all_pairs[allowed].tolist()
+                        system.add_interaction(DebyeHuckelInteraction(f'u{i}',f'u{j}',charge=.7,
+                            temperature=300.,rebuild_check_every=1,excluded_pairs=excluded,name=f'DH_{i}_{j}'))
+            if rows:
+                system.add_interaction(CalibratedCaptureInteraction(rows,rest_distance_nm=rest,
+                    depth_kbt=8.,width_nm=1.,temperature=300.,switch_on_nm=4.,cutoff_nm=6.,
+                    docking=DockingMorseParameters(dockrest,depth,alpha,1.,2.)))
         integrator=OverdampedFMBDIntegrator(5.,IntegratorOptions(scheme='euler_brownian',internal_scheme='nma'),generator=self.torch_rng)
-        self.sim=Simulation(system,ClockProtocol(self),integrator)
+        self.sim=Simulation(system,ClockProtocol(self),integrator,internal_force_model=internal_force)
         self.sim.initialize();self.trial_step=0;self.membership=signature
         self.event('fmbd_system_built',groups=self.active_groups,n_bodies=len(self.active),n_modes=self.model.n_mode,
                    pose_brownian=True,modal_brownian=True,OU=False)
@@ -556,7 +579,7 @@ class Assembly:
         # The legacy singleton BUFFER stores all pair bounds in 48 KiB shared
         # memory and is limited to 48 bodies. Larger cohorts use the general
         # resident cluster MC/FPT path from the initial all-monomer state.
-        if self.n>48 or not self.resident_enabled or self.bonds or bool(cp.any(self.q!=0.).get()):return False
+        if self.model.n_node!=882 or 'ports' in self.cfg or self.n>48 or not self.resident_enabled or self.bonds or bool(cp.any(self.q!=0.).get()):return False
         engine=getattr(self,'_batched_mc',None)
         if hasattr(engine,'current_energy'):engine.current_energy.clear()
         if self.resident is None:
@@ -616,6 +639,10 @@ class Assembly:
             cl.C[...]=self.c[i]-cl.offsets[0]@rotation.T;cl.R[...]=rotation
         return True
 
+    def mc_diffusion_bound(self):
+        if 'ports' not in self.cfg:return 154.4038628574113
+        return max(float(cp.linalg.eigvalsh(cl.D[:3,:3])[-1].get()) for cl in self.clusters.values())
+
     def advance_mc(self,h_us):
         if self.cfg.get('mc_backend')=='gpu_resident_cluster_packets':
             if not hasattr(self,'_resident_cluster'):self._resident_cluster=ResidentClusterMC(self,POSE_CUDA)
@@ -646,7 +673,7 @@ class Assembly:
             # The original reduction confirms the 110 nm decision boundary.
             if not self.advance_far(end_ps):
                 gap=out['gap']
-                h=1.e-5 if gap<=8.5 else min(.001,max(1.e-5,(.1*max(.05,gap-6.))**2/(4.*154.4038628574113)))
+                h=1.e-5 if gap<=8.5 else min(.001,max(1.e-5,(.1*max(.05,gap-6.))**2/(4.*self.mc_diffusion_bound())))
                 h=min(h,(end_ps-self.t_ps)/1.e6)
                 if h>0.:
                     self.advance_mc(h);self.t_ps+=h*1.e6
@@ -709,7 +736,7 @@ class Assembly:
             i,a,j,b=edge
             if i not in self.active or j not in self.active:continue
             port=0 if a=='R' else 1
-            d=self.energy.distances(i,j)[port*6:(port+1)*6]
+            d=self.energy.distances(i,j)[port*self.port_size:(port+1)*self.port_size]
             key=f'{i}:{a}:{j}:{b}'
             if bool(cp.all(d>8.).get()):
                 since=self.release_since.setdefault(key,self.t_ps)
@@ -727,8 +754,10 @@ class Assembly:
                 if i not in self.active or j not in self.active:continue
                 lengths=self.energy.distances(i,j)
                 for port,a,b in list(self.eligible_ports(i,j)):
-                    d=lengths[port*6:(port+1)*6]
-                    good=bool(cp.all(d<=cp.asarray(bounds)).get()) and float(self.energy.binding(d).sum().get())<=self.criteria['binding_energy_upper_kBT']
+                    d=lengths[port*self.port_size:(port+1)*self.port_size]
+                    good=bool(cp.all(d<=cp.asarray(bounds)).get())
+                    if good and self.criteria['binding_energy_upper_kBT'] is not None:
+                        good=float(self.energy.binding(d).sum().get())<=self.criteria['binding_energy_upper_kBT']
                     key=f'{i}:{a}:{j}:{b}'
                     if not good:self.full_since.pop(key,None);continue
                     since=self.full_since.setdefault(key,self.t_ps)
@@ -768,7 +797,7 @@ class Assembly:
     def write_structure(self,path):
         bonds=[]
         for i,a,j,b in self.bonds:
-            aa=RIGHT if a=='R' else LEFT;bb=RIGHT if b=='R' else LEFT
+            aa=self.right if a=='R' else self.left;bb=self.right if b=='R' else self.left
             bonds += [InterBodyBond(f'u{i}',int(na),f'u{j}',int(nb)) for na,nb in zip(aa,bb)]
         sim=type('Output',(),{'system':self.output_system()})()
         context=type('Context',(),{'environment':{'box_nm':self.cfg['box_nm']}})()
@@ -827,6 +856,13 @@ class Assembly:
         # the fixed physical preset and checkpoint policy before construction.
         self.t_ps=float(data['time_ps'])
         for k in ('c','R','q'):getattr(self,k)[:]=cp.asarray(data[k])
+        if self.c.shape!=(self.n,3) or self.R.shape!=(self.n,3,3) or self.q.shape!=(self.n,self.model.n_mode):
+            raise ValueError('Initial q/R/c dimensions differ from the body model/count')
+        if not all(bool(cp.isfinite(x).all().get()) for x in (self.c,self.R,self.q)):
+            raise ValueError('Initial state must be finite')
+        if (float(cp.abs(self.R@self.R.transpose(0,2,1)-cp.eye(3)).max().get())>1.e-8 or
+                bool(cp.any(cp.linalg.det(self.R)<=0.).get())):
+            raise ValueError('Initial rotations must belong to SO(3)')
         self.y=self.X[None]+(self.q@self.phi.T).reshape(self.n,self.model.n_node,3)
         self.xyz=cp.einsum('nij,nkj->nki',self.R,self.y)+self.c[:,None]
         self.body_radii=cp.linalg.norm(self.y,axis=2).max(axis=1)
@@ -853,19 +889,23 @@ class Assembly:
         self._state_valid=True;self._advancing=False
         self._last_checkpoint_time_ps=float(self.t_ps)
 
-    def run(self):
+    def run(self, *, max_intervals=None):
         if not getattr(self,'_state_valid',True):
             raise RuntimeError('Cannot continue a partial assembly state; resume the last consistent checkpoint')
         self._advancing=False
         end_ps=math.inf if self.cfg['end_us'] is None else float(self.cfg['end_us'])*1.e6
         reason='time_reached';last_wall_output=last_checkpoint=time.perf_counter()
+        intervals=0
         try:
             while self.t_ps<end_ps-1.e-6:
+                if max_intervals is not None and intervals>=max_intervals:
+                    reason='requested_interval_limit';break
                 wall_limit=self.cfg.get('wall_limit_s')
                 if wall_limit is not None and time.perf_counter()-self.started>=wall_limit:
                     reason='wall_limit';break
                 if (self.out/'stop_requested.txt').exists():reason='user_stop';break
                 gap,_=self.route()
+                interval_start_ps=self.t_ps
                 # MC, FMBD, the common clock, and topology must commit as one
                 # interval. A failure may leave device arrays partially moved.
                 self._advancing=True
@@ -890,13 +930,14 @@ class Assembly:
                         if self.cfg.get('mc_backend')=='gpu_resident_cluster_packets':
                             self.advance_mc_packet(end_ps)
                         elif not (gap>8.5 and self.advance_far(end_ps)):
-                            h=1.e-5 if gap<=8.5 else min(.001,max(1.e-5,(.1*max(.05,gap-6.))**2/(4.*154.4038628574113)))
+                            h=1.e-5 if gap<=8.5 else min(.001,max(1.e-5,(.1*max(.05,gap-6.))**2/(4.*self.mc_diffusion_bound())))
                             h=min(h,(end_ps-self.t_ps)/1.e6)
                             self.advance_mc(h);self.t_ps+=h*1.e6
                             if h>1.e-5:self.stats['buffer_sweeps']+=1
                     self._advancing=False
                     if self.t_ps>=self.next_mc_output_ps:
                         self.snapshot('MC');self.next_mc_output_ps=self.t_ps+float(self.cfg['mc_output_us'])*1.e6
+                if self.t_ps>interval_start_ps:intervals+=1
                 if time.perf_counter()-last_wall_output>=self.cfg.get('publish_wall_s',5.):
                     self.snapshot('FMBD' if self.active else 'MC');last_wall_output=time.perf_counter()
                 if time.perf_counter()-last_checkpoint>=self.cfg.get('checkpoint_wall_s',30.):

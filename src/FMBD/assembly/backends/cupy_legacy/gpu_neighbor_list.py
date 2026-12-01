@@ -104,7 +104,7 @@ def dense_rebuild(backend, i, j, slot):
 
 
 class PreallocatedNeighborBuilder:
-    def __init__(self, backend, maximum_nodes=2048):
+    def __init__(self, backend, maximum_nodes=16384):
         self.backend = backend
         self.maximum_nodes = maximum_nodes
         self.m = None
@@ -141,7 +141,37 @@ class PreallocatedNeighborBuilder:
         self.offset_kernel((1,), (256,),
                            (self.block_counts, self.block_offsets, np.int32(self.blocks),
                             backend.counts, np.int32(slot)))
+        required=int(backend.counts[slot].get())
+        if hasattr(backend,'resize_lists'):backend.resize_lists(required)
         self.compact_kernel((self.blocks,), (256,),
                             (self.flags, self.block_offsets, np.int32(self.total),
                              backend.lists[slot]))
         self.gpu_rebuilds += 1
+
+
+class SparsePairBuilder:
+    """Multi-block discovery without an (m,m,3) FP64 distance tensor.
+
+    Stable ascending flattened indices preserve sparse energy reduction order.
+    Only flags occupy O(m²) bytes; the retained index list is compact.
+    """
+    def __init__(self):
+        self.module=cp.RawModule(code=CUDA,options=('--std=c++11','--fmad=false'))
+        self.flag=self.module.get_function('neighbor_flags')
+        self.m=None
+
+    def build(self, xa, xb):
+        m=len(xa)
+        if xa.shape!=(m,3) or xb.shape!=(m,3) or m*m>2**31-1:
+            raise ValueError('Unsupported homogeneous pair geometry')
+        if self.m!=m:
+            self.m=m;self.blocks=(m*m+1023)//1024
+            self.flags=cp.empty(m*m,dtype=cp.uint8)
+            self.counts=cp.empty(self.blocks,dtype=cp.int32)
+            self.refs=cp.empty(6*m,dtype=cp.float64)
+            self.centers=cp.zeros((2,3),dtype=cp.float64)
+        xyz=cp.ascontiguousarray(cp.stack((xa,xb)))
+        self.flag((self.blocks,),(256,),(xyz,self.centers,np.float64(1.),np.int32(0),np.int32(1),
+            np.int32(m),self.flags,self.counts,self.refs))
+        pairs=cp.flatnonzero(self.flags).astype(cp.int64)
+        return pairs//m,pairs%m

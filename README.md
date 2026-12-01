@@ -175,3 +175,7 @@ model, mode reduction, nodal force projection, hydrodynamic mobility, Brownian
 integration, origin-dependent thermal drift, and built-in interactions.
 It distinguishes the implemented approximations from exact finite-rotation
 and configuration-dependent hydrodynamic formulations.
+
+The explicit-topology `AcceleratedAssemblySimulation` extends the latest GPU-resident
+cluster MC/FPT path to larger homogeneous bodies, including 7247-node 24HB units,
+with packed nonlinear FMBD callbacks. See [its scope and validation](docs/accelerated_assembly.md).

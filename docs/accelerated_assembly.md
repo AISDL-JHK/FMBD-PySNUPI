@@ -1,0 +1,111 @@
+# Explicit-topology GPU-resident assembly (0.4)
+
+`FMBD.assembly.AcceleratedAssemblySimulation` exposes the latest resident
+cluster MC/cached-protection-radius FPT engine for identical bodies with
+explicit left/right physical ports. The older `CampaignAssemblySimulation`
+retains its calibrated 882-node/six-pair preset. Neither constructor launches
+an integration; call `run()` explicitly. The general `AssemblySimulation`
+remains the reference API for arbitrary Python potential callbacks.
+
+## Topology, forces and scheduling
+
+Supply `ports={"left": [...], "right": [...]}` with corresponding node order,
+1..128 distinct nodes at each end, and explicit capture/Morse/DH parameters
+and operational docking criteria. The optimized potential remains capture
+(depth 8 kBT, width 1 nm, switch/cut 4/6 nm), Morse (switch/cut 1/2 nm),
+DH (charge .7 e, 300 K, Mg 20 mM, dielectric 80, four-Debye-length cutoff).
+Unsupported screening or force-law changes are rejected. Both R–L and L–R
+are candidates; occupied ports have one partner. Only eligible exact binding
+pairs are excluded from DH, including retention of an existing bound pair.
+There is no whole-node electrostatic exclusion. For a purely geometric/dwell
+basin, explicitly use `binding_energy_upper_kBT=None`; no energy threshold
+is added to such a criterion.
+
+No 6HB geometry, drag or modal dimension is substituted. The supplied model
+sets its reference geometry, modal operators and full rigid resistance.
+Generalized runs require an explicit validated initial `q/R/c` dictionary.
+They bypass the 882-node singleton BUFFER helper and immediately use the
+general resident cluster MC/FPT engine. Up to 128 bodies are supported.
+
+`flexible_setup(world, system)` is an explicit optional callback: active bodies
+have already been added as `u0`, `u1`, etc.; add interactions and return a
+body-name → internal-force-provider mapping (or None for linear ROM).
+The callback can use a packed GPU interaction and nonlinear projected FE
+provider. Its energy **must match the supplied MC law**. Arbitrary custom
+forces without an equivalent supported MC energy cannot use this accelerated
+path. Omitting the callback uses the built-in interactions and linear ROM.
+The caller supplies `dynamics_signature`, hashing its code and constitutive
+inputs. The 24HB application in Simulation_Scripts demonstrates this contract.
+
+Pure MC executes packets of 64 sweeps by default; contact, protection radii,
+MH acceptance and endpoint gates stay on GPU. Near MC is 10 ps. The archived
+adaptive buffer schedule spans 10–1000 ps with the actual cluster's largest
+translational diffusion eigenvalue replacing the six-HB scheduling constant.
+During FMBD, remote MC advances 10 ps followed by two 5 ps Euler Brownian
+FMBD steps, on the same clock (a truncated final interval is shared equally).
+No FPT is used while any FMBD group is active. OU stays off. All active bodies
+retain their internal modes, translation and rotation.
+
+## FPT and its modeling scope
+
+Each rigid cluster's resistance is assembled from all members, transformed
+to its center of mobility. Its full 6×6 tensor drives near MC, including
+translation/rotation coupling. Protection spheres use the current frozen
+physical shape, periodic minimum-image center separation and a 7 nm safety
+separation beyond the finite force support. Radii and diffusion are cached
+until the cluster layout/shape changes. FPT requires every radius ≥110 nm.
+
+For each domain, draw a survival quantile, invert the centered absorbing-sphere
+survival law, scale by radius²/diffusion and choose the earliest exit. Every
+cluster advances by this same elapsed time. Its winner is uniformly on the
+boundary; survivors are sampled from the killed heat kernel conditional on
+survival. A physical-time cap interrupts *all* domains with the survivor law.
+Discard unobserved future exits and reconstruct all domains at the new time.
+No free Gaussian is substituted for an interrupted survivor.
+
+The retained far-field approximation is **isotropic translation with
+trace(Dtt)/3**, followed by a separate rotational Brownian walk, or uniform
+SO(3) after the archived rotational mixing threshold. Rotation is not frozen.
+This is not exact anisotropic, coupled six-dimensional first passage. That
+approximation is retained from the latest archived implementation, rather
+than introducing a new FPT model during a performance port.
+
+## Memory, output and restart
+
+Binding cardinality is compiled independently of the six rigid DOFs. Sparse
+list slots grow with actual neighbor demand. Overflow rolls back the
+incomplete MC sweep and retries its *same* noise row. Multi-block GPU discovery
+retains stable ascending pair indices and avoids a dense (m,m,3) FP64 tensor;
+there is no 2048-node fallback for a 7247-node unit. Sparse scalar energies use
+the same builder. No cutoff, exclusion, potential or RNG law changes with
+list capacity.
+
+Native coarse `system.cif/.psf`, `final_structure.cif/.psf`, DCD, VMD loader,
+progress/events/logs and checkpoints use the FMBD output module. mmCIF is Å;
+DCD/state arrays remain nm. Logging/publication policy is the existing campaign
+policy. Docking is checked every 500 FMBD steps (2.5 ns at 5 ps); a 10 ns dwell
+is inferred from consecutive checks, not continuous-time crossing detection.
+Post-dock relaxation deadlines remain in physical time, including on restart.
+
+A restart writes to a separate directory. Model SHA, topology, all physical
+and docking parameters, the caller's dynamics signature and a versioned CUDA/
+algorithm signature must agree. Only termination, device and output intervals
+can change. Compact CuPy call-tape RNG and explicit Torch integrator RNG are
+restored. Exact replay requires a matching GPU/CuPy/CUDA environment. Different
+packet layouts or reference algorithms do not imply bitwise-identical paths.
+A failed partial MC/FMBD interval cannot replace the last consistent restart.
+`run(max_intervals=N)` is an explicit short verification cap, not a timestep.
+
+## Verification
+
+Optional CUDA tests compare 24-pair fused energy to an independent CPU KDTree,
+include an occupied port, check list-overflow rollback/noise reuse, all-24-pair
+docking, the 200 ns deadline and aggregate resistance. GPU FPT inverse
+quantiles are checked against the CPU survival function; killed-kernel radial
+moments are checked against the absorbing-sphere spectral density.
+
+The application additionally validates the actual 7247-node/500-mode inputs:
+CPU/GPU/packed-FMBD energy parity, truncated FPT with frozen q, nonlinear FMBD
+coupled to a remote MC cluster, bitwise state/RNG restart and same-state short
+physical-span timings. Those timings do not establish a natural long-run
+assembly speed, equilibrium, yield or probability of ring closure.
