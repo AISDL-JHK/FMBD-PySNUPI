@@ -214,7 +214,9 @@ class PreallocatedNeighborBuilder:
             dense_rebuild(backend, i, j, slot)
             self.fallback_rebuilds += 1
             return
-        if m >= 512:
+        # Sorting/cell setup outweighs dense GPU discovery for small models
+        # (including the archived 882-node six-helix preset).
+        if m >= 4096:
             if self.cell_builder is None:
                 self.cell_builder = CellNeighborBuilder(backend)
             self.cell_builder.rebuild(i, j, slot)

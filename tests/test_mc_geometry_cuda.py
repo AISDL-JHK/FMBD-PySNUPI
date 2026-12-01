@@ -21,7 +21,7 @@ def cuda():
 @pytest.mark.parametrize('case', ['random', 'periodic', 'boundary', 'empty'])
 def test_cell_neighbors_match_dense_pair_order_and_references(cuda, case):
     cp = cuda
-    from FMBD.assembly.backends.cupy_legacy.gpu_neighbor_list import PreallocatedNeighborBuilder
+    from FMBD.assembly.backends.cupy_legacy.gpu_neighbor_list import CellNeighborBuilder
     m = 600
     rng = np.random.default_rng(829)
     xyz = rng.uniform(-35., 35., (2, m, 3))
@@ -41,7 +41,7 @@ def test_cell_neighbors_match_dense_pair_order_and_references(cuda, case):
                         xyz=cp.asarray(xyz), c=cp.asarray(centers))
     backend = SimpleNamespace(w=w, counts=cp.empty(1, dtype=cp.int32),
         lists=cp.empty((1, m*m), dtype=cp.int32), refs=cp.empty((1, 6*m)))
-    builder = PreallocatedNeighborBuilder(backend)
+    builder = CellNeighborBuilder(backend)
     builder.rebuild(0, 1, 0)
     shift = -w.box*cp.rint((w.c[1]-w.c[0])/w.box)
     xb = w.xyz[1]+shift
@@ -51,7 +51,20 @@ def test_cell_neighbors_match_dense_pair_order_and_references(cuda, case):
     np.testing.assert_array_equal(backend.lists[0, :count].get(), expected.get())
     np.testing.assert_array_equal(backend.refs[0, :3*m].get(), xyz[0].ravel())
     np.testing.assert_array_equal(backend.refs[0, 3*m:].get(), xb.get().ravel())
-    assert builder.cell_rebuilds == 1 and builder.fallback_rebuilds == 0
+
+
+def test_small_models_keep_existing_gpu_builder(cuda):
+    cp = cuda
+    from FMBD.assembly.backends.cupy_legacy.gpu_neighbor_list import PreallocatedNeighborBuilder
+    m = 882
+    w = SimpleNamespace(model=SimpleNamespace(n_node=m), box=2500.,
+        xyz=cp.zeros((2, m, 3)), c=cp.zeros((2, 3)))
+    backend = SimpleNamespace(w=w, counts=cp.empty(1, dtype=cp.int32),
+        lists=cp.empty((1, m*m), dtype=cp.int32), refs=cp.empty((1, 6*m)))
+    builder = PreallocatedNeighborBuilder(backend)
+    builder.rebuild(0, 1, 0)
+    assert builder.cell_rebuilds == 0 and builder.gpu_rebuilds == 1
+    assert int(backend.counts[0].get()) == m*m
 
 
 def _world(cp, case):
