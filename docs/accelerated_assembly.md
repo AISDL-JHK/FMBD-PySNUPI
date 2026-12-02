@@ -311,3 +311,46 @@ The AABB-only prototype was not adopted: its isolated far-MC benchmark was
 about 3x faster, but its matched natural pilot took 128.15 s versus 125.84 s.
 Qualification must include the near/list-valid path, natural mixed workloads,
 all saved states/RNG/caches and end-to-end cost. No full-day result is implied.
+
+## Exact nonzero-energy lookahead (0.5.7)
+
+For pure rigid worlds with at least 16 bodies, energy lookahead also evaluates
+nonzero DH/capture/Morse interactions. It is selected only when a current
+domain pair already has a finite nonzero cached energy. Unknown/zero-energy
+states retain the existing free prediction or original bulk fallback; failed
+zero-energy/ref-validity predictions must not spawn repeated energy lookahead
+attempts. A first ordinary bulk packet may initialize energies before this
+optimization becomes eligible. Each pair's four old/trial combinations
+over the predicted small-step path run on separate GPU blocks. They use the
+original ordered Verlet entries, native exclusions, FP64 expressions and
+256-thread reduction tree. An initialized old cached energy must bit-match its
+recomputation; it is not silently replaced to make prediction succeed.
+
+The verifier visits interacting clusters in the original key/tie order and
+uses the original log-uniform acceptance tape. It records cache/dirty histories
+only for completed, all-accepted sweeps. A later rejection, timestep switch,
+domain uncertainty or reference change stops certification at the preceding
+verified prefix. Only that prefix's poses and cache row are committed; zero
+certificates from an unverified future are never applied. The original engine
+then executes exactly the next unverified sweep with the same noise/key/uniform
+row. The remaining suffix is predicted again, without recursion or RNG redraw.
+
+Intermediate prefixes do not run a duplicate zero-step screen: the immediately
+following original sweep supplies that screen and all event priorities. Final
+packet endpoints still use the original diagnostic reduction. Public
+`run_tape` consumes the same supplied rows, returns the original total counts
+and every traced pose, and restores the owner clock even on an exception.
+No derived prediction is checkpoint state. Active-FMBD worlds, unsupported
+diffusion/interval regimes, dense domain graphs (more than 16 pairs) and short
+suffixes retain the original sampler. `energy_packets=False` disables this
+extension while retaining the 0.5.6 zero-energy path; `free_packets=False`
+disables both prediction paths. Multi-GPU prefetch remains separately opt-in,
+and still requires at least 1.5x whole-simulation speedup for adoption.
+
+A whole-packet all-accepted prototype was not adopted: one rejection forced
+the complete packet to be repeated, reducing a short 8.16x result to 1.44x on
+a longer 94-body nonzero-energy fixture. Prefix recovery removed that repeated
+work. Qualification must include real rejections and reference rebuilds,
+full-tape cache/pose/RNG equivalence, and natural whole-wall cost. These are
+single-GPU MC optimizations, not removal of the global close-pair FPT gate or
+validation of a 100 ms/day assembly run.
