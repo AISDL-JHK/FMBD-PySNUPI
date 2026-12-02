@@ -261,3 +261,53 @@ an isotropic translational approximation whereas MC uses the full coupled
 requires separate anisotropic/rotational/no-passage validation, plus a local
 event queue, domain bursting and checkpointed latent-domain state. No such
 physics or FPT scheduler change is part of 0.5.5.
+
+## Verified full-6x6 free packets (0.5.6)
+
+The next optimization evaluates the original small midpoint rigid steps on
+multiple SMs of **one GPU**, one warp per rigid cluster. It is not an isotropic
+FPT propagator or a combined larger Brownian step. The supplied Gaussian,
+permutation and acceptance tapes are unchanged. Flexible/active-FMBD worlds
+retain their original path. Rigid aggregates use their actual heterogeneous
+6x6 factors and the original body-to-cluster mapping.
+
+Predictions never modify authoritative poses, clocks or caches. Each current
+and trial body sphere must remain in the packet domains. For potentially
+interacting pairs, the verifier reproduces the original coarse candidate
+screen and proves either all four node AABBs are separated or that the exact
+cached neighbor list remains valid for all old/trial combinations. The latter
+checks the original all-node reference displacement maxima against the 2 nm
+skin, a node-distance/movement certificate against the actual DH cutoff, and
+all allowed native pairs independently against the 6 nm capture support.
+Only the same original zero-energy certificates may bypass sequential MH.
+Nonzero finite cached energies in the node-list path, or any required
+list/reference change, force fallback.
+
+For adaptive intervals, the first implementation supports the existing binary
+10 ps / 1 ns regime when `D_max <= 15.625 nm^2/us`. The current gap determines
+the candidate interval; the verifier confirms that choice before **every**
+predicted proposal. Other diffusion bounds retain the original engine unless
+an explicit fixed interval is supplied. Internal pairs in a rigid aggregate
+do not contribute MC interaction energies or the adaptive gap; available
+internal docking ports must nevertheless retain the original handoff checks.
+
+The unchanged 110 nm FPT gate must remain blocked at every nonterminal
+predicted state. Physical ends and unclipped output-step stopping semantics
+are retained. The original zero-step endpoint screen supplies exact diagnostic
+minima and event priority. On success, cached energies are set to zero only for
+the exact union of pairs the original MH broad phase would certify. Ordered
+lists, reference arrays, slot assignments and all other initialized cache bits
+remain unchanged. On any uncertainty the entire uncommitted prediction is
+discarded and the original engine consumes the **same** already supplied tape.
+
+`free_packets=False` selects the previous packet engine. Free prediction
+buffers are derived, disposable state; they introduce no new physical clock,
+random stream or checkpoint state. Counters distinguish attempts, discarded
+predictions and committed physical steps. `stage_cycles_scope` explicitly
+excludes the new multi-SM kernels from the sequential-kernel counters; compare
+GPU-synchronized whole wall time, not those incomplete stage fractions.
+
+The AABB-only prototype was not adopted: its isolated far-MC benchmark was
+about 3x faster, but its matched natural pilot took 128.15 s versus 125.84 s.
+Qualification must include the near/list-valid path, natural mixed workloads,
+all saved states/RNG/caches and end-to-end cost. No full-day result is implied.

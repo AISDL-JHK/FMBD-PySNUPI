@@ -222,7 +222,7 @@ class PrefetchedClusterMC:
                     geometry_bounds=root.geometry_bounds, fpt_witness=root.fpt_witness,
                     displacement_bounds=root.displacement_bounds, trial_cells=root.trial_cells,
                     verlet_guard=root.verlet_guard,packet_domains=root.packet_domains,
-                    domain_padding_nm=root.domain_padding_nm)
+                    domain_padding_nm=root.domain_padding_nm,free_packets=root.free_packets)
                 engine.layout()
                 # Mirror construction uses its default stream. Finish these
                 # static uploads before the worker's nonblocking stream reads.

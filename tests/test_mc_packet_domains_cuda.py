@@ -65,7 +65,10 @@ def assert_equal(a,b):
         if key=='lists':
             assert len(a[key])==len(b[key])
             for x,y in zip(a[key],b[key]):np.testing.assert_array_equal(x,y)
-        else:np.testing.assert_array_equal(a[key],b[key],err_msg=key)
+        else:
+            np.testing.assert_array_equal(a[key],b[key],err_msg=key)
+            if a[key].dtype==np.float64:
+                np.testing.assert_array_equal(a[key].view(np.uint64),b[key].view(np.uint64),err_msg=key+' bits')
 
 
 @pytest.mark.parametrize('case',['buffer','periodic','interacting','high_diffusion','far','flexible','coupled','aggregate'])
