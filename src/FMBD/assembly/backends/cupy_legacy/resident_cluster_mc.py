@@ -31,7 +31,7 @@ __device__ double rmargin(double reach,double box,const double* a,const double* 
  return 1.e-10+128.*2.2204460492503131e-16*(reach+box+fabs(a[0])+fabs(a[1])+fabs(a[2])+fabs(b[0])+fabs(b[1])+fabs(b[2]));
 }
 // Stable compaction: contiguous chunks preserve ascending body-pair order.
-__device__ int rcompact(const int* flags,int* output,int size){
+__device__ int rcompact(const int* flags,int* output,int size,const int* mapping=nullptr){
  __shared__ int offsets[RT/32],count;int tid=threadIdx.x,chunk=(size+RT-1)/RT,begin=tid*chunk,end=min(size,begin+chunk),num=0;
  for(int k=begin;k<end;++k)num+=flags[k]!=0;
  if(!__syncthreads_or(num!=0))return 0;
@@ -40,7 +40,32 @@ __device__ int rcompact(const int* flags,int* output,int size){
  for(int delta=1;delta<32;delta*=2){int value=__shfl_up_sync(0xffffffff,inclusive,delta);if(lane>=delta)inclusive+=value;}
  if(lane==31)offsets[warp]=inclusive;__syncthreads();
  if(tid==0){int sum=0;for(int k=0;k<RT/32;++k){int v=offsets[k];offsets[k]=sum;sum+=v;}count=sum;}__syncthreads();
- int at=offsets[warp]+inclusive-num;for(int k=begin;k<end;++k)if(flags[k])output[at++]=k;__syncthreads();return count;
+ int at=offsets[warp]+inclusive-num;for(int k=begin;k<end;++k)if(flags[k])output[at++]=mapping?mapping[k]:k;__syncthreads();return count;
+}
+// A packet domain is only a broad-phase certificate, NEVER a physical wall.
+// Actual current AND trial body spheres must fit before any pair is omitted.
+// An escaped sphere falls back to the original dense screen on the same tape.
+__device__ bool rdomain_inside(const double* center,double radius,const double* anchor,
+                              double envelope,double box){
+ double square=0.;for(int q=0;q<3;++q){double d=center[q]-anchor[q];d-=box*nearbyint(d/box);square+=d*d;}
+ double pad=rmargin(envelope,box,center,anchor)*4.;
+ return isfinite(radius)&&isfinite(square)&&sqrt(square)+radius+pad<envelope;
+}
+extern "C" __global__ void prepare_packet_domains(
+ const double* c,const double* br,const double* radius,int N,double box,double support,double padding,
+ double* anchors,double* envelopes,int* mask,int* pairs,int* count){
+ int tid=threadIdx.x;
+ for(int i=tid;i<N;i+=RT){for(int q=0;q<3;++q)anchors[3*i+q]=c[3*i+q];
+  envelopes[i]=radius_bound(br+9*i,radius[i])+padding;}
+ __syncthreads();
+ for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;bool keep=i<j;
+  if(keep){double square=0.;for(int q=0;q<3;++q){double d=anchors[3*j+q]-anchors[3*i+q];d-=box*nearbyint(d/box);square+=d*d;}
+   double reach=envelopes[i]+envelopes[j]+support;
+   reach+=4.*rmargin(reach,box,anchors+3*i,anchors+3*j);
+   // Nonfinite/borderline geometry cannot certify separation.
+   keep=!(isfinite(square)&&isfinite(reach)&&square>reach*reach);}
+  mask[k]=keep;}
+ __syncthreads();int size=rcompact(mask,pairs,N*N);if(tid==0)count[0]=size;
 }
 struct RC {
  int n,m,g,E,L;double box;double* C;double* R;const double* B;const int* group;
@@ -51,6 +76,7 @@ struct RC {
  const double* local_boxes;double* boxes;double* trial_boxes;const int* port_index;
  int hash_size,bitmap_words;int* hash_heads;int* hash_ends;int* hash_next;int* hash_cells;
  unsigned int* trial_bitmap;int* trial_stats;
+ const double* nextC;const double* nextR;double* guard_meta;int* guard_valid;int* guard_stats;
 };
 // Bounds are in the cluster's frozen reference frame, not an approximate
 // fitted rod/capsule. abs(R)*extent encloses every node even after roundoff
@@ -106,6 +132,46 @@ __device__ double rmove_bound(RC& z,int body,bool trial,const double* nextC,cons
   double component=fabs(center)+extent+1.e-10+512.*2.2204460492503131e-16*scale;
   square+=component*component;
  }return sqrt(square)*(1.+32.*2.2204460492503131e-16)+1.e-10;
+}
+// A verified node-displacement maximum remains an upper bound after adding
+// a conservative rigid-motion envelope. The frozen local AABB encloses all
+// nodes; abs(deltaR)*extent does not assume perfectly orthogonal rotations.
+// This only avoids checks CERTAIN to pass the original 2 nm skin criterion.
+// Failure/borderline/unsupported geometry runs the original node reduction.
+__device__ double rguard_motion(RC& z,int body,bool trial,const double* saved,
+                               const double* shift,const double* oldshift){
+ int g=z.group[body];const double* c=(trial?z.nextC:z.C)+3*g;
+ const double* r=(trial?z.nextR:z.R)+9*g;const double* local=z.local_boxes+6*body;
+ double square=0.;
+ for(int q=0;q<3;++q){
+  double center=c[q]-saved[q],extent=0.;
+  double scale=4.+fabs(c[q])+fabs(saved[q])+fabs(shift[q])+fabs(oldshift[q]);
+  for(int a=0;a<3;++a){double delta=r[3*q+a]-saved[3+3*q+a];
+   center+=delta*local[a];extent+=fabs(delta)*local[3+a];
+   scale+=(fabs(r[3*q+a])+fabs(saved[3+3*q+a]))*(fabs(local[a])+local[3+a]);}
+  center+=shift[q]-oldshift[q];
+  double component=fabs(center)+extent+1.e-10+512.*2.2204460492503131e-16*scale;
+  square+=component*component;
+ }
+ return sqrt(square)*(1.+32.*2.2204460492503131e-16)+1.e-10;
+}
+__device__ void rguard_save(RC& z,int slot,int i,int j,bool aa,bool bb,
+                           const double* shift,double am,double bm){
+ if(!USE_VERLET_GUARD)return;
+ if(z.group[i]<0||z.group[j]<0||!isfinite(am)||!isfinite(bm)){z.guard_valid[slot]=0;return;}
+ double* meta=z.guard_meta+(long long)slot*32;meta[0]=am;meta[1]=bm;
+ int ids[2]={i,j};bool trials[2]={aa,bb};
+ for(int k=0;k<2;++k){int g=z.group[ids[k]];double* out=meta+2+12*k;
+  const double* c=(trials[k]?z.nextC:z.C)+3*g;const double* r=(trials[k]?z.nextR:z.R)+9*g;
+  for(int q=0;q<3;++q)out[q]=c[q];for(int q=0;q<9;++q)out[3+q]=r[q];}
+ for(int q=0;q<3;++q)meta[26+q]=shift[q];z.guard_valid[slot]=1;
+}
+__device__ bool rguard_safe(RC& z,int slot,int i,int j,bool aa,bool bb,const double* shift){
+ if(!USE_VERLET_GUARD||!z.guard_valid[slot]||z.group[i]<0||z.group[j]<0)return false;
+ const double* meta=z.guard_meta+(long long)slot*32;double zero[3]={0.,0.,0.};
+ double a=meta[0]*(1.+32.*2.2204460492503131e-16)+rguard_motion(z,i,aa,meta+2,zero,zero);
+ double b=meta[1]*(1.+32.*2.2204460492503131e-16)+rguard_motion(z,j,bb,meta+14,shift,meta+26);
+ return isfinite(a)&&isfinite(b)&&a+b<2.-1.e-10;
 }
 __device__ double rport_choice(RC& z,int i,int j,int u,int v,bool aa,bool bb,
                               const double* nextC,const double* nextR,const double* image){
@@ -228,27 +294,34 @@ __device__ double rpair(RC& z,int i,int j,int moved,bool energy,double* minimum)
   double reach=(aa?z.tb:z.bounds)[i]+(bb?z.tb:z.bounds)[j]+6.;
   reach+=rmargin(reach,z.box,ca,cb);
   if(d2>reach*reach){*minimum=RINF;return 0.;}}
- __shared__ int slot,build,prefix[RT];
+ __shared__ int slot,build,guard_skip,prefix[RT];
  if(tid==0){slot=z.slots[i*z.n+j];build=0;
   if(slot<0){if(*z.used>=z.E){*z.error=1;}else{slot=(*z.used)++;z.slots[i*z.n+j]=slot;build=1;}}}
  __syncthreads();if(*z.error)return RNAN;
  double* ref=z.refs+(long long)slot*6*z.m;
- if(!build){double ma=0.,mb=0.;for(int k=tid;k<z.m;k+=RT){double a=0.,b=0.;
+ if(!build){
+  if(tid==0){guard_skip=rguard_safe(z,slot,i,j,aa,bb,shift);++z.guard_stats[guard_skip?0:1];}__syncthreads();
+  if(!guard_skip){double ma=0.,mb=0.;for(int k=tid;k<z.m;k+=RT){double a=0.,b=0.;
    for(int q=0;q<3;++q){double u=xa[3*k+q]-ref[3*k+q],v=xb[3*k+q]+shift[q]-ref[3*z.m+3*k+q];a+=u*u;b+=v*v;}
    ma=fmax(ma,a);mb=fmax(mb,b);}
   double am=rmax(ma,z.scratch),bm=rmax(mb,z.scratch);
-  if(tid==0)build=sqrt(am)+sqrt(bm)>2.;__syncthreads();}
+  if(tid==0){double a=sqrt(am),b=sqrt(bm);build=a+b>2.;
+   if(!build)rguard_save(z,slot,i,j,aa,bb,shift,a,b);
+   else if(USE_VERLET_GUARD)z.guard_valid[slot]=0;
+  }__syncthreads();}}
  if(build&&moved<0){if(tid==0){*z.error=2;z.request[0]=i;z.request[1]=j;z.request[2]=slot;}__syncthreads();return RNAN;}
  int* list=z.lists+(long long)slot*z.L;
 #if USE_TRIAL_CELLS
  if(build&&z.hash_size){bool built=rbuild_cells(z,xa,xb,shift,slot,list,ref);
-  if(tid==0&&built){++z.trial_stats[0];build=0;}__syncthreads();if(*z.error)return RNAN;}
+  if(tid==0&&built){++z.trial_stats[0];build=0;if(!*z.error)rguard_save(z,slot,i,j,aa,bb,shift,0.,0.);}
+  __syncthreads();if(*z.error)return RNAN;}
 #endif
  if(build){int count=0;for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)++count;
   prefix[tid]=count;__syncthreads();if(tid==0){++z.trial_stats[1];int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}if(sum>z.L){*z.error=3;z.request[0]=sum;}else z.counts[slot]=sum;}__syncthreads();
   if(*z.error)return RNAN;
   int pos=prefix[tid];for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)list[pos++]=k;
-  for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}__syncthreads();}
+  for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}__syncthreads();
+  if(tid==0)rguard_save(z,slot,i,j,aa,bb,shift,0.,0.);__syncthreads();}
  double value=0.,near=RINF;
  const unsigned char* allowed=z.allowed+BP*(i*z.n+j);
  for(int k=tid;k<z.counts[slot];k+=RT){int pair=list[k],u=pair/z.m,v=pair%z.m;
@@ -274,7 +347,10 @@ extern "C" __global__ void cluster_packet(
  const double* noise,const double* keys,const double* logu,int K,int N,int M,int G,int E,int L,
  double box,double begin,double end,double output_at,double handoff,double fixed_h,int events,
  double* result,double* traces,int trace,const double* local_boxes,double* boxes,double* trial_boxes,const int* port_index,double* swept_bounds,
- int hash_size,int bitmap_words,int* hash_heads,int* hash_ends,int* hash_next,int* hash_cells,unsigned int* trial_bitmap){
+ int hash_size,int bitmap_words,int* hash_heads,int* hash_ends,int* hash_next,int* hash_cells,unsigned int* trial_bitmap,
+ double* guard_meta,int* guard_valid,
+ const double* domain_anchors,const double* domain_envelopes,const int* domain_mask,
+ const int* domain_pairs,const int* domain_count,int* screen_flags){
  int tid=threadIdx.x;
  __shared__ double scratch[RT],clock,h,gap,minport,protection,oldtotal,newtotal;
  __shared__ double body_centers[3*RG],cluster_centers[3*RG],sphere_radius[RG],frozen_radius[RG];
@@ -284,11 +360,18 @@ extern "C" __global__ void cluster_packet(
  __shared__ int current_valid[RG],trial_valid[RG];
  __shared__ int witness,full_fpt;
  __shared__ int trial_stats[2];
+ __shared__ int guard_stats[2];
+ __shared__ int domain_valid,domain_sparse_screens,domain_fallbacks;
  __shared__ int error,completed,attempts,accepted,buffer,reason,ncandidate,permutation[RG],interacting[RG],accept,box_skip;
  if(tid==0){error=completed=attempts=accepted=buffer=reason=0;witness=-1;clock=begin;gap=minport=protection=RINF;stamp=clock64();for(int k=0;k<4;++k)cycles[k]=0;}
  RC z={N,M,G,E,L,box,C,R,B,group,nodes,offsets,orient,starts,members,c,br,x,tc,tr,tx,bounds,tb,bp,allowed,freeports,bind,p,slots,counts,lists,refs,used,&error,request,scratch,current_valid,trial_valid,local_boxes,boxes,trial_boxes,port_index};
  z.hash_size=hash_size;z.bitmap_words=bitmap_words;z.hash_heads=hash_heads;z.hash_ends=hash_ends;z.hash_next=hash_next;z.hash_cells=hash_cells;z.trial_bitmap=trial_bitmap;z.trial_stats=trial_stats;
- if(tid<2)trial_stats[tid]=0;
+ z.nextC=trialC;z.nextR=trialR;z.guard_meta=guard_meta;z.guard_valid=guard_valid;z.guard_stats=guard_stats;
+ if(tid<2){trial_stats[tid]=0;guard_stats[tid]=0;}
+ if(tid==0){domain_valid=USE_PACKET_DOMAINS;domain_sparse_screens=domain_fallbacks=0;}
+ // Validity is launch-local. External/FPT/MC-mirror updates or a host-side
+ // neighbor rebuild cannot leave a certificate for a different reference.
+ for(int k=tid;k<E;k+=RT)guard_valid[k]=0;
  for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
  __syncthreads();
  for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
@@ -299,20 +382,28 @@ extern "C" __global__ void cluster_packet(
   if(!events){for(int k=tid;k<N*N;k+=RT)lower[k]=RNAN;__syncthreads();}
   if(events){
    for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
+   if(domain_valid){bool escaped=false;
+    for(int i=tid;i<N;i+=RT)escaped|=!rdomain_inside(c+3*i,bounds[i],domain_anchors+3*i,domain_envelopes[i],box);
+    if(__syncthreads_or(escaped)){if(tid==0){domain_valid=0;++domain_fallbacks;}}__syncthreads();}
+   // Public endpoints retain the exact original diagnostic minimum. Inside
+   // a packet, every omitted pair is beyond both 8.5 nm and dt saturation.
+   bool sparse=domain_valid&&completed<K&&clock<end&&clock<output_at;
+   int pair_count=sparse?domain_count[0]:N*N;
+   if(tid==0)domain_sparse_screens+=sparse;__syncthreads();
    for(int k=tid;k<3*N;k+=RT)body_centers[k]=c[k];
    for(int k=tid;k<3*G;k+=RT)cluster_centers[k]=C[k];
    for(int i=tid;i<N;i+=RT)sphere_radius[i]=bounds[i];
    for(int i=tid;i<G;i+=RT)frozen_radius[i]=cluster_radius[i];
    __syncthreads();
    double best=RINF;
-   for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;double lo=RINF;
+   for(int index=tid;index<pair_count;index+=RT){int k=sparse?domain_pairs[index]:index;int i=k/N,j=k%N;double lo=RINF;
     if(i<j){double d2=0.;for(int q=0;q<3;++q){double d=body_centers[3*j+q]-body_centers[3*i+q];d-=box*nearbyint(d/box);d2+=d*d;}
      proposed[k]=d2; // MH overwrites this workspace only after all screens.
      lo=sqrt(d2)-sphere_radius[i]-sphere_radius[j];if(group[i]!=group[j]&&lo>8.5)best=fmin(best,lo);}
-    lower[k]=RNAN;pairflags[k]=i<j&&lo<=8.5;
+    lower[k]=RNAN;screen_flags[index]=i<j&&lo<=8.5;
    }
    double far=rmin(best,scratch);
-   int count=rcompact(pairflags,candidates,N*N);if(tid==0){gap=far;minport=RINF;ncandidate=count;}
+   int count=rcompact(screen_flags,candidates,pair_count,sparse?domain_pairs:nullptr);if(tid==0){gap=far;minport=RINF;ncandidate=count;}
    __syncthreads();
    for(int v=0;v<ncandidate;++v){int i=candidates[v]/N,j=candidates[v]%N;
     // An unallocated/empty list returns the original 10.5 nm sentinel. Do
@@ -349,6 +440,11 @@ extern "C" __global__ void cluster_packet(
    if(tid==0&&witness==G*G)witness=-1;__syncthreads();
    }
    if(tid==0){if(minport<handoff-1.e-9)reason=1;else if(minport<=handoff+1.e-9)reason=7;else if(gap>8.5&&protection>=110.-1.e-9)reason=2;}__syncthreads();
+   if(reason&&sparse){double far=RINF;
+    for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;if(i<j&&!domain_mask[k]&&group[i]!=group[j]){double d2=0.;
+     for(int q=0;q<3;++q){double d=body_centers[3*j+q]-body_centers[3*i+q];d-=box*nearbyint(d/box);d2+=d*d;}
+     double lo=sqrt(d2)-sphere_radius[i]-sphere_radius[j];if(lo>8.5)far=fmin(far,lo);}}
+    double exact_far=rmin(far,scratch);if(tid==0)gap=fmin(gap,exact_far);__syncthreads();}
    if(reason)break;
   }
   if(tid==0){if(clock>=end)reason=3;else if(clock>=output_at)reason=5;}__syncthreads();if(reason)break;
@@ -375,8 +471,19 @@ extern "C" __global__ void cluster_packet(
    double shift2=0.;for(int q=0;q<3;++q){double d=tc[3*i+q]-c[3*i+q];shift2+=d*d;}
    swept_bounds[i]=fmax(bounds[i],tb[i]+sqrt(shift2));}
   __syncthreads();
+  if(domain_valid){bool escaped=false;
+   for(int i=tid;i<N;i+=RT)escaped|=!rdomain_inside(c+3*i,bounds[i],domain_anchors+3*i,domain_envelopes[i],box)||
+                                  !rdomain_inside(tc+3*i,tb[i],domain_anchors+3*i,domain_envelopes[i],box);
+   if(__syncthreads_or(escaped)){
+    // The sparse current screen did not initialize omitted workspaces.
+    // Populate them before evaluating this unchanged proposal densely.
+    for(int k=tid;k<N*N;k+=RT)if(!domain_mask[k]){lower[k]=RNAN;
+     if(events){int i=k/N,j=k%N;double d2=0.;for(int q=0;q<3;++q){double d=c[3*j+q]-c[3*i+q];d-=box*nearbyint(d/box);d2+=d*d;}proposed[k]=d2;}}
+    if(tid==0){domain_valid=0;++domain_fallbacks;}
+   }__syncthreads();}
   // Screen all four old/trial choices before any sequential MH decision.
-  for(int k=tid;k<N*N;k+=RT){int i=k/N,j=k%N;bool hit=false;
+  bool sparse_mh=domain_valid;int mh_pair_count=sparse_mh?domain_count[0]:N*N;
+  for(int index=tid;index<mh_pair_count;index+=RT){int k=sparse_mh?domain_pairs[index]:index;int i=k/N,j=k%N;bool hit=false;
    bool possible=i<j&&group[i]!=group[j]&&(group[i]>=0||group[j]>=0);
    // One enclosing old-center sphere contains both poses. The periodic
    // minimum-image metric obeys the triangle inequality; unwrapped motion
@@ -389,9 +496,9 @@ extern "C" __global__ void cluster_packet(
     for(int aa=0;aa<2;++aa)for(int bb=0;bb<2;++bb){double d2=0.;const double* ca=(aa?tc:c)+3*i;const double* cb=(bb?tc:c)+3*j;
      for(int q=0;q<3;++q){double d=cb[q]-ca[q];d-=box*nearbyint(d/box);d2+=d*d;}
      double reach=(aa?tb:bounds)[i]+(bb?tb:bounds)[j]+fmax(6.,p[0]);reach+=rmargin(reach,box,ca,cb);hit|=d2<=reach*reach;}
-   pairflags[k]=hit;
+   pairflags[k]=hit;screen_flags[index]=hit;
   }
-  __syncthreads();int count=rcompact(pairflags,candidates,N*N);if(tid==0)ncandidate=count;__syncthreads();
+  __syncthreads();int count=rcompact(screen_flags,candidates,mh_pair_count,sparse_mh?domain_pairs:nullptr);if(tid==0)ncandidate=count;__syncthreads();
   if(tid==0){unsigned long long t=clock64();cycles[1]+=t-stamp;stamp=t;}__syncthreads();
   // A node-distance certificate proves zero DH and capture energy for all
   // four choices. Omitted Verlet entries are at least 8.5 nm away now.
@@ -465,7 +572,7 @@ extern "C" __global__ void cluster_packet(
   if(tid==0){++completed;clock+=h*1.e6;buffer+=h>1.e-5;}
   __syncthreads();
  }
- if(tid==0){result[0]=reason;result[1]=completed;result[2]=clock;result[3]=attempts;result[4]=accepted;result[5]=buffer;result[6]=gap;result[7]=minport;result[8]=protection;result[9]=error;result[10]=*used;for(int k=0;k<4;++k)result[11+k]=cycles[k];for(int k=0;k<3;++k)result[15+k]=request[k];result[18]=trial_stats[0];result[19]=trial_stats[1];}
+ if(tid==0){result[0]=reason;result[1]=completed;result[2]=clock;result[3]=attempts;result[4]=accepted;result[5]=buffer;result[6]=gap;result[7]=minport;result[8]=protection;result[9]=error;result[10]=*used;for(int k=0;k<4;++k)result[11+k]=cycles[k];for(int k=0;k<3;++k)result[15+k]=request[k];result[18]=trial_stats[0];result[19]=trial_stats[1];result[20]=guard_stats[0];result[21]=guard_stats[1];result[22]=domain_sparse_screens;result[23]=domain_fallbacks;result[24]=USE_PACKET_DOMAINS?domain_count[0]:N*N;}
 }
 '''
 
@@ -479,7 +586,8 @@ class ResidentClusterMC:
     Geometry and energy kernels run on the world stream shared with Torch.
     """
     def __init__(self, world, pose_cuda, *, geometry_bounds=True, fpt_witness=True,
-                 displacement_bounds=True, trial_cells=None):
+                 displacement_bounds=True, trial_cells=None, verlet_guard=None,
+                 packet_domains=None, domain_padding_nm=8.):
         self.w = world
         self.pose_cuda = pose_cuda
         if not 2<=world.n<=128:
@@ -493,13 +601,21 @@ class ResidentClusterMC:
         self.fpt_witness = bool(fpt_witness)
         self.displacement_bounds = bool(displacement_bounds)
         self.trial_cells = bool(world.model.n_node>=4096 if trial_cells is None else trial_cells)
+        self.verlet_guard = bool(world.model.n_node>=4096 if verlet_guard is None else verlet_guard)
+        self.packet_domains = bool(world.n>=16 if packet_domains is None else packet_domains)
+        self.domain_padding_nm = float(domain_padding_nm)
+        if not math.isfinite(self.domain_padding_nm) or self.domain_padding_nm<0.:
+            raise ValueError('Packet domain padding must be finite and nonnegative')
         code=(f'#define HP {h}\n#define BP {2*h}\n#define USE_GEOMETRY_BOUNDS {int(self.geometry_bounds)}\n'
               +f'#define USE_FPT_WITNESS {int(self.fpt_witness)}\n'
               +f'#define USE_DISPLACEMENT_BOUNDS {int(self.displacement_bounds)}\n'
               +f'#define USE_TRIAL_CELLS {int(self.trial_cells)}\n'
+              +f'#define USE_VERLET_GUARD {int(self.verlet_guard)}\n'
+              +f'#define USE_PACKET_DOMAINS {int(self.packet_domains)}\n'
               +CUDA.replace('#define RG 64',f'#define RG {self.body_capacity}'))
         self.module = cp.RawModule(code=pose_cuda+code, options=('--std=c++11', '--fmad=false'))
         self.kernel = self.module.get_function('cluster_packet')
+        self.prepare_domains = self.module.get_function('prepare_packet_domains')
         self.shared_memory_bytes=int(self.kernel.attributes['shared_size_bytes'])
         shared_limit=int(cp.cuda.runtime.getDeviceProperties(world.device)['sharedMemPerBlock'])
         if self.shared_memory_bytes>shared_limit:
@@ -559,7 +675,17 @@ class ResidentClusterMC:
         self.local_boxes=cp.ascontiguousarray(cp.concatenate(((lo+hi)*.5,(hi-lo)*.5),axis=1))
         self.boxes,self.trial_boxes=cp.empty((n,6)),cp.empty((n,6))
         self.swept_bounds=cp.empty(n)
-        self.result = cp.empty(20)
+        self.result = cp.empty(25)
+        self.domain_anchors=cp.empty_like(w.c)
+        self.domain_envelopes=cp.empty(n)
+        self.domain_mask=cp.empty(n*n,dtype=cp.int32)
+        self.domain_pairs=cp.empty(n*n,dtype=cp.int32)
+        self.domain_count=cp.zeros(1,dtype=cp.int32)
+        self.screen_flags=cp.empty(n*n,dtype=cp.int32)
+        # Omitted coarse gaps must also saturate the original adaptive dt.
+        # Their exact minimum is restored at externally visible endpoints.
+        self.domain_support=max(8.5,6.,float(w.energy.cutoff),
+            6.+math.sqrt(.4*float(self.params[8].get())))+1.e-8
         self.trial_hash_size=(1 << (4*m-1).bit_length()) if self.trial_cells and 1<=m<=16384 else 0
         self.trial_bitmap_words=((m*m+255)//256+31)//32 if self.trial_hash_size else 0
         self.trial_hash_heads=cp.empty(max(1,self.trial_hash_size),dtype=cp.int32)
@@ -588,6 +714,10 @@ class ResidentClusterMC:
             lists[:self.capacity,:self.lists.shape[1]] = self.lists
             refs[:self.capacity] = self.refs
         self.counts,self.lists,self.refs = counts,lists,refs
+        # Certificates are reset by each launch, so no stale reference state
+        # is preserved across capacity growth or external neighbor rebuilds.
+        self.guard_meta=cp.empty((capacity,32),dtype=cp.float64)
+        self.guard_valid=cp.empty(capacity,dtype=cp.int32)
         self.capacity = capacity
 
     def resize_lists(self, required):
@@ -612,9 +742,17 @@ class ResidentClusterMC:
         if events and w.active:raise ValueError('Event packets require the pure-MC state')
         if not events and fixed_h<=0.:raise ValueError('A fixed MC interval is required without event screening')
         total=dict(reason=0,steps=0,time_ps=w.t_ps,attempts=0,accepted=0,buffer=0,
-                   trial_cell_rebuilds=0,trial_dense_rebuilds=0,trial_list_rebuilds=0)
+                   trial_cell_rebuilds=0,trial_dense_rebuilds=0,trial_list_rebuilds=0,
+                   verlet_guard_skips=0,verlet_full_checks=0,
+                   domain_sparse_screens=0,domain_fallbacks=0)
         while True:
             used_steps=total['steps']
+            if self.packet_domains:
+                self.prepare_domains((1,),(256,),(
+                    w.c,w.R,w.body_radii,np.int32(n),np.float64(w.box),
+                    np.float64(self.domain_support),np.float64(self.domain_padding_nm),
+                    self.domain_anchors,self.domain_envelopes,self.domain_mask,
+                    self.domain_pairs,self.domain_count))
             self.kernel((1,),(256,),(
                 e.C,e.R,e.B,self.group,self.starts,self.members,e.nodes,e.offsets,e.orientations,w.body_radii,
                 self.cluster_radius,w.c,w.R,w.xyz,self.tc,self.tr,self.tx,self.bounds,self.tb,self.bp,self.allowed,
@@ -626,13 +764,18 @@ class ResidentClusterMC:
                 np.int32(events),self.result,traces[used_steps:] if trace else traces,np.int32(trace),
                 self.local_boxes,self.boxes,self.trial_boxes,self.port_index,self.swept_bounds,
                 np.int32(self.trial_hash_size),np.int32(self.trial_bitmap_words),
-                self.trial_hash_heads,self.trial_hash_ends,self.trial_hash_next,self.trial_hash_cells,self.trial_bitmap))
+                self.trial_hash_heads,self.trial_hash_ends,self.trial_hash_next,self.trial_hash_cells,self.trial_bitmap,
+                self.guard_meta,self.guard_valid,self.domain_anchors,self.domain_envelopes,
+                self.domain_mask,self.domain_pairs,self.domain_count,self.screen_flags))
             out=cp.asnumpy(self.result)
             total['reason']=int(out[0]);total['steps']+=int(out[1]);total['time_ps']=float(out[2])
             total['attempts']+=int(out[3]);total['accepted']+=int(out[4]);total['buffer']+=int(out[5])
             total['stage_cycles']=out[11:15].tolist()
             total['trial_cell_rebuilds']+=int(out[18]);total['trial_dense_rebuilds']+=int(out[19])
             total['trial_list_rebuilds']+=int(out[18]+out[19])
+            total['verlet_guard_skips']+=int(out[20]);total['verlet_full_checks']+=int(out[21])
+            total['domain_sparse_screens']+=int(out[22]);total['domain_fallbacks']+=int(out[23])
+            total['domain_candidate_pairs']=int(out[24])
             total['gap']=float(out[6]);total['minimum_binding']=float(out[7]);total['protection_radius']=float(out[8])
             if total['reason']==8:
                 self.resize_lists(int(out[15]));continue
@@ -652,7 +795,8 @@ class ResidentClusterMC:
             (e.C,e.R,e.groups,e.nodes,w.xyz,w.xyz,np.int32(n),np.int32(m)))
         e.current_energy.clear()
         self.counters['packets']+=1;self.counters['sweeps']+=total['steps']
-        for key in ('trial_cell_rebuilds','trial_dense_rebuilds'):
+        for key in ('trial_cell_rebuilds','trial_dense_rebuilds','verlet_guard_skips','verlet_full_checks',
+                    'domain_sparse_screens','domain_fallbacks'):
             self.counters[key]=self.counters.get(key,0)+total[key]
         if trace:total['trace']=traces[:total['steps']+1]
         return total

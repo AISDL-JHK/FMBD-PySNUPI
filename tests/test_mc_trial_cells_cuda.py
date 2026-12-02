@@ -15,7 +15,7 @@ def cuda():
 def _probe(cp):
     from FMBD.assembly.backends.cupy_legacy.resident_cluster_mc import CUDA
     from FMBD.assembly.backends.cupy_legacy.assembly import POSE_CUDA
-    source = '#define HP 1\n#define BP 2\n#define USE_GEOMETRY_BOUNDS 1\n'+POSE_CUDA
+    source = '#define HP 1\n#define BP 2\n#define USE_GEOMETRY_BOUNDS 1\n#define USE_VERLET_GUARD 1\n'+POSE_CUDA
     source += CUDA.split('extern "C" __global__ void cluster_packet')[0]
     source += r'''
     extern "C" __global__ void probe(const double* xa,const double* xb,const double* shift,

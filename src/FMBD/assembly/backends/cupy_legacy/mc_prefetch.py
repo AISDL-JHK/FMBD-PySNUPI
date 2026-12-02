@@ -220,7 +220,9 @@ class PrefetchedClusterMC:
                 mirror.energy = PairEnergy(mirror)
                 engine = ResidentClusterMC(mirror, root.pose_cuda,
                     geometry_bounds=root.geometry_bounds, fpt_witness=root.fpt_witness,
-                    displacement_bounds=root.displacement_bounds, trial_cells=root.trial_cells)
+                    displacement_bounds=root.displacement_bounds, trial_cells=root.trial_cells,
+                    verlet_guard=root.verlet_guard,packet_domains=root.packet_domains,
+                    domain_padding_nm=root.domain_padding_nm)
                 engine.layout()
                 # Mirror construction uses its default stream. Finish these
                 # static uploads before the worker's nonblocking stream reads.
@@ -282,7 +284,9 @@ class PrefetchedClusterMC:
                        fixed_h=fixed_h, events=events, trace=trace)
         initial_clock = root.w.t_ps
         totals = dict(steps=0, attempts=0, accepted=0, buffer=0,
-                      trial_cell_rebuilds=0, trial_dense_rebuilds=0, trial_list_rebuilds=0)
+                      trial_cell_rebuilds=0, trial_dense_rebuilds=0, trial_list_rebuilds=0,
+                      verlet_guard_skips=0, verlet_full_checks=0,
+                      domain_sparse_screens=0, domain_fallbacks=0)
         traces, cycles = [], np.zeros(4)
         count = len(noise)
         consumed = 0

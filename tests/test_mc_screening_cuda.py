@@ -14,8 +14,9 @@ def cuda():
 
 def test_compaction_preserves_pair_order_for_all_workspaces(cuda):
     cp = cuda
+    from FMBD.assembly.backends.cupy_legacy.assembly import POSE_CUDA
     from FMBD.assembly.backends.cupy_legacy.resident_cluster_mc import CUDA
-    kernel = cp.RawKernel(CUDA.split('struct RC')[0]+r'''
+    kernel = cp.RawKernel(POSE_CUDA+CUDA.split('struct RC')[0]+r'''
     extern "C" __global__ void compact_probe(const int* flags,int* out,int* count,int n){
       int value=rcompact(flags,out,n);if(threadIdx.x==0)*count=value;
     }''', 'compact_probe', options=('--std=c++11', '--fmad=false'))
@@ -109,23 +110,28 @@ def test_fpt_witness_preserves_all_poses_clocks_and_exit_diagnostics(cuda, case,
 
 
 @pytest.mark.parametrize('trial', [False, True])
-def test_displacement_envelope_encloses_every_node_with_periodic_shifts(cuda, trial):
+@pytest.mark.parametrize('certificate',['proposal','verlet'])
+def test_displacement_envelope_encloses_every_node_with_periodic_shifts(cuda, trial, certificate):
     cp = cuda
     from FMBD.assembly.backends.cupy_legacy.assembly import POSE_CUDA
     from FMBD.assembly.backends.cupy_legacy.resident_cluster_mc import CUDA
     from scipy.spatial.transform import Rotation
-    code = POSE_CUDA+'\n#define HP 1\n#define BP 2\n#define USE_GEOMETRY_BOUNDS 1\n'
+    code = POSE_CUDA+'\n#define HP 1\n#define BP 2\n#define USE_GEOMETRY_BOUNDS 1\n#define USE_VERLET_GUARD 1\n'
     code += CUDA.split('extern "C" __global__ void cluster_packet')[0]
     code += r'''
     extern "C" __global__ void bound_probe(
         const int* group,const double* box,const double* C,const double* R,
         const double* nc,const double* nr,const double* x,const double* radius,
         const double* image,const double* oldimage,double* bound,double* actual,
-        int n,int m,int trial){
+        int n,int m,int trial,int guard){
       int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;
       RC z={};z.group=group;z.local_boxes=box;z.C=(double*)C;z.R=(double*)R;
       z.c=(double*)C;z.bounds=(double*)radius;
-      bound[i]=rmove_bound(z,i,trial,nc,nr,image+3*i,oldimage+3*i);
+      z.nextC=nc;z.nextR=nr;
+      double saved[12];for(int q=0;q<3;++q)saved[q]=C[3*i+q];
+      for(int q=0;q<9;++q)saved[3+q]=R[9*i+q];
+      bound[i]=guard?rguard_motion(z,i,trial,saved,image+3*i,oldimage+3*i):
+                     rmove_bound(z,i,trial,nc,nr,image+3*i,oldimage+3*i);
       double maximum=0.;
       for(int node=0;node<m;++node){const double* y=x+3*(i*m+node);double sq=0.;
         for(int q=0;q<3;++q){
@@ -144,16 +150,17 @@ def test_displacement_envelope_encloses_every_node_with_periodic_shifts(cuda, tr
     boxes = np.c_[(lo+hi)*.5, (hi-lo)*.5]
     C = rng.uniform(-1., 1., (n, 3))*10.**rng.uniform(-6., 14., (n, 1))
     R = Rotation.random(n, random_state=rng).as_matrix()
+    if certificate=='verlet':R[::8]+=rng.normal(size=R[::8].shape)*1.e-8
     nc = C+rng.normal(size=C.shape)*10.**rng.uniform(-10., 3., (n, 1))
     nr = R@Rotation.from_rotvec(rng.normal(size=(n, 3))*10.**rng.uniform(-12., 0., (n, 1))).as_matrix()
     oldimage = rng.integers(-10, 11, (n, 3))*2500.
     image = oldimage+rng.integers(-1, 2, (n, 3))*2500.
     group = np.arange(n, dtype=np.int32)
-    group[::4] = -1
+    if certificate=='proposal':group[::4] = -1
     radius = np.linalg.norm(x, axis=2).max(axis=1)
     inputs = [cp.asarray(a) for a in (group, boxes, C, R, nc, nr, x, radius, image, oldimage)]
     bound, actual = cp.empty(n), cp.empty(n)
-    probe(((n+127)//128,), (128,), (*inputs, bound, actual, np.int32(n), np.int32(m), np.int32(trial)))
+    probe(((n+127)//128,), (128,), (*inputs, bound, actual, np.int32(n), np.int32(m), np.int32(trial),np.int32(certificate=='verlet')))
     bound, actual = bound.get(), actual.get()
     assert np.isfinite(bound).all() and np.isfinite(actual).all()
     assert (bound >= actual).all(), np.max(actual-bound)

@@ -211,3 +211,53 @@ continuous-time Brownian/first-passage exactness. Communication, cache checks,
 discarded speculation, layout setup and output must be included when measuring
 whole-run performance. High rejection/cache-rebuild rates can erase the gain.
 Short MC improvements do not demonstrate a 100 ms assembly finishing in a day.
+
+The campaign adoption gate is at least **1.5x end-to-end speedup over the
+best optimized single-device execution of the same algorithm**, including
+communication, synchronization, retries and output. A matched 157.37185 us
+natural pilot of the initial prefetch candidate achieved only about 1.10x;
+prefetch remains experimental and disabled by default. That pilot is not a
+benchmark of subsequent single-device packet-domain optimizations.
+
+## Certified spatial MC packets (0.5.5)
+
+For 16 or more bodies, `ResidentClusterMC` prepares a GPU-resident ordered
+pair graph once per kernel launch. Each body has an enclosing periodic
+domain around its initial body origin, with 8 nm of displacement padding.
+Pairs whose entire domains are separated beyond both the original broad
+phase support and adaptive-timestep saturation need not be screened again
+at every sweep. The graph preserves the original ascending body-pair order.
+It is a calculation certificate, not a physical boundary or a new cutoff.
+
+Every current and trial enclosing body sphere is checked against its domain.
+On escape, borderline/nonfinite geometry, the unchanged proposal is evaluated
+with the original dense screen; no move is reflected, rejected or redrawn
+because of a domain boundary. Checks cover all old/trial combinations and
+periodic minimum-image distances. Frozen node geometry, original 6x6 noise
+factors, midpoint pose arithmetic, sequential MH ordering, physical intervals,
+FPT threshold and random tape are unchanged. Flexible bodies and multi-body
+rigid clusters retain their original semantics.
+
+An omitted pair cannot set a shorter adaptive interval: its coarse gap is
+beyond `max(8.5, 6 + sqrt(0.4*D_max))` nm, with numerical padding. Every public
+packet/event/output endpoint restores the exact original diagnostic minimum.
+Graphs are reconstructed on every launch, including neighbor/capacity retries
+and after external FPT/FMBD/pose changes; no new physical restart state is
+introduced. `packet_domains=False` selects the dense reference path. Low-level
+`domain_padding_nm` changes only certificate lifetime, not allowed motion.
+
+Large bodies also use a launch-local rigid-motion certificate to avoid
+rechecking all nodes when the original 2 nm Verlet skin is certainly valid.
+The certificate uses the actual frozen-node AABB and accumulated poses;
+uncertain checks retain the original node maximum reduction and threshold.
+Reference arrays, ordered lists and rebuild decisions remain unchanged.
+`verlet_guard=False` selects the original check. Counters expose sparse
+screens, domain fallbacks, skipped skin checks and full skin checks.
+
+These changes reduce the global *work* induced by a close pair but do not
+remove the global small-step clock or enable local FPT. The current FPT uses
+an isotropic translational approximation whereas MC uses the full coupled
+6x6 diffusion. Expanding that approximation to individually isolated bodies
+requires separate anisotropic/rotational/no-passage validation, plus a local
+event queue, domain bursting and checkpointed latent-domain state. No such
+physics or FPT scheduler change is part of 0.5.5.
