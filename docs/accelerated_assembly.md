@@ -109,3 +109,39 @@ CPU/GPU/packed-FMBD energy parity, truncated FPT with frozen q, nonlinear FMBD
 coupled to a remote MC cluster, bitwise state/RNG restart and same-state short
 physical-span timings. Those timings do not establish a natural long-run
 assembly speed, equilibrium, yield or probability of ring closure.
+
+## Exact MC screening certificates (0.5.2)
+
+Resident cluster MC reuses the current center-distance calculation for the
+proposal screen, compacts candidates with an ordered warp scan, and reuses
+each pair's four periodic-image shifts across its nodes and binding sites.
+The periodic image still uses the original FP64 division and rounding; no
+fast-math, lower precision, cutoff change or new neighbor approximation is used.
+
+For at least eight MC clusters, an ordered pair below the unchanged 110 nm
+FPT gate is retained as a witness. Its current separation is recomputed on
+every sweep. While that actual pair still proves the gate cannot pass, the
+full all-pair protection scan is unnecessary. A failed certificate immediately
+restores the full scan; handoff, FPT, output, end and packet exits also compute
+the exact returned minimum. This changes neither protection domains nor FPT
+sampling, and does not add asynchronous local FPT.
+
+A frozen-coordinate enclosing box also bounds the maximum node displacement
+under a proposed rigid move, including all four old/trial periodic-image
+choices and explicit FP64 roundoff padding. If the existing exact minimum and
+this conservative displacement envelope prove zero DH energy, only the
+actual native binding sites must be tested for capture. Otherwise the original
+all-node certificate and sequential Metropolis evaluations run unchanged.
+`ResidentClusterMC(..., fpt_witness=False, displacement_bounds=False)` disables
+these two certificates for independent same-noise checks.
+
+Optional CUDA regressions cover stable pair order up to 128-body workspaces,
+periodic contacts, heterogeneous rigid dimers, crossing the FPT gate, partial
+end/output boundaries, and conservative displacement envelopes over widely
+varying coordinate scales. Noise draws, proposal covariance, Metropolis order,
+physical clocks and capacity-retry reuse are unchanged. The versioned kernel
+signature changes, so an older checkpoint is not silently accepted.
+
+Short MC benchmarks are not a 100 ms assembly runtime prediction: a single
+close pair still limits the global MC interval, and routing, active FMBD,
+docking and output must be measured in the full campaign.

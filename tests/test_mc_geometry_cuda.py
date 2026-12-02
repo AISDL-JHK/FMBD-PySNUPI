@@ -130,7 +130,8 @@ def test_geometry_bounds_preserve_noise_tape_and_every_pose(cuda, case, events):
     results = []
     for enabled in [False, True]:
         w = _world(cp, case)
-        engine = ResidentClusterMC(w, POSE_CUDA, geometry_bounds=enabled)
+        engine = ResidentClusterMC(w, POSE_CUDA, geometry_bounds=enabled,
+                                   displacement_bounds=enabled)
         out = engine.run_tape(noise, keys, uniform, fixed_h=1.e-5,
                               events=events, trace=True)
         results.append((w.c.get(), w.R.get(), w.xyz.get(), out))
@@ -154,7 +155,8 @@ def test_geometry_bounds_with_flexible_body_outside_mc_layout(cuda, case):
         w = _world(cp, case)
         w.active = {0}
         active_xyz = w.xyz[0].get().copy()
-        engine = ResidentClusterMC(w, POSE_CUDA, geometry_bounds=enabled)
+        engine = ResidentClusterMC(w, POSE_CUDA, geometry_bounds=enabled,
+                                   displacement_bounds=enabled)
         out = engine.run_tape(*tape, fixed_h=1.e-5, events=False, trace=True)
         np.testing.assert_array_equal(w.xyz[0].get(), active_xyz)
         values.append((w.c.get(), w.R.get(), w.xyz.get(), out['trace'].get(), out['accepted']))
