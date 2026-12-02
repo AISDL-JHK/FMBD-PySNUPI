@@ -549,6 +549,10 @@ class Assembly:
         integrator=OverdampedFMBDIntegrator(5.,IntegratorOptions(scheme='euler_brownian',internal_scheme='nma'),generator=self.torch_rng)
         self.sim=Simulation(system,ClockProtocol(self),integrator,internal_force_model=internal_force)
         self.sim.initialize();self.trial_step=0;self.membership=signature
+        self._fmbd_graph=None
+        if self.cfg.get('fmbd_execution','eager')=='cuda_graph':
+            from FMBD.cuda_graph import CUDAGraphRunner
+            self._fmbd_graph=CUDAGraphRunner(self.sim)
         self.event('fmbd_system_built',groups=self.active_groups,n_bodies=len(self.active),n_modes=self.model.n_mode,
                    pose_brownian=True,modal_brownian=True,OU=False)
 
@@ -569,9 +573,15 @@ class Assembly:
         self.build_fmbd()
         self.fine_dt_ps=common_dt_ps/2.
         self.sim.integrator.dt=self.fine_dt_ps
-        for _ in range(2):
-            self.sim.step(self.trial_step);self.trial_step+=1
-            self.stats['fmbd_steps']+=1;self.epoch_steps+=1
+        graph=getattr(self,'_fmbd_graph',None)
+        if graph is not None:
+            graph.advance(2)
+            self.trial_step+=2
+            self.stats['fmbd_steps']+=2;self.epoch_steps+=2
+        else:
+            for _ in range(2):
+                self.sim.step(self.trial_step);self.trial_step+=1
+                self.stats['fmbd_steps']+=1;self.epoch_steps+=1
         self.sync_fmbd()
 
     def advance_singleton_search(self,end_ps):

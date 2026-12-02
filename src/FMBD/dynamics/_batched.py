@@ -57,7 +57,7 @@ def step_batched(integrator, system, forces, context, force_evaluator, diagnosti
     for name in names:
         body=system.bodies[name]
         state,model=body.state,body.model
-        saved[name]={field:None if getattr(state,field) is None else getattr(state,field).clone()
+        saved[name]={field:None if getattr(state,field) is None else (getattr(state,field).clone() if midpoint else getattr(state,field))
                      for field in ('c','R','q','a')}
         def draw(size,enabled):
             if not enabled:
@@ -86,7 +86,14 @@ def step_batched(integrator, system, forces, context, force_evaluator, diagnosti
         if full and midpoint:
             deta=deta+_noise(integrator,group,samples,'pose1',sqrt_dt,rigid=True)
         dc,dtheta=deta[:,:3],deta[:,3:]
-        thermal_mask=dc.new_tensor([body.dynamics.pose_brownian for body in group.bodies])[:,None]
+        # In particular, do not construct this CUDA tensor from a Python list
+        # in every step: that issues a host-to-device copy and breaks capture.
+        flags=tuple(body.dynamics.pose_brownian for body in group.bodies)
+        cached=getattr(group,'_thermal_mask',None)
+        if cached is None or cached[0]!=flags:
+            cached=(flags,torch.tensor(flags,device=dc.device,dtype=dc.dtype)[:,None])
+            group._thermal_mask=cached
+        thermal_mask=cached[1]
         dc=dc+group.model_vectors('rigid_thermal_drift')*thermal_mask*(integrator.dt if full else half)
         if full:
             dc=_cap(dc,options.max_translation_step)

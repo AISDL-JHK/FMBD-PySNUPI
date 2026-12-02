@@ -146,18 +146,15 @@ class Simulation:
                         for i, name in enumerate(group.names):
                             if name in linear_indices:
                                 modal[i] = linear_modal[linear_indices[name]]
-                nf=model.X.new_zeros((len(group.bodies),model.n_node,3))
-                nm=torch.zeros_like(nf)
                 ft=model.X.new_zeros((len(group.bodies),3))
                 fr=torch.zeros_like(ft)
                 strain=-0.5*(q*modal).sum(dim=1) if diagnostics else None
                 for i,name in enumerate(group.names):
-                    nodal[name]=NodalWrench(nf[i],nm[i])
                     forces[name]=GeneralizedForce(ft[i],fr[i],modal[i])
                     if diagnostics and name not in self.internal_force_model:
                         energies[f'body.{name}.strain']=strain[i]
         else:
-            nodal = {name: NodalWrench.zeros(body.model.n_node, device=body.model.X.device, dtype=body.model.X.dtype) for name, body in self.system.bodies.items()}
+            nodal = {}
             forces = {name: GeneralizedForce.zeros(body.model.n_mode, device=body.model.X.device, dtype=body.model.X.dtype) for name, body in self.system.bodies.items()}
             for name, body in self.system.bodies.items():
                 if name in self.internal_force_model:
@@ -197,7 +194,12 @@ class Simulation:
         for index, interaction in enumerate(self.system.interactions):
             result = linker_results[index] if index in linker_results else interaction.compute(self.system, context, diagnostics=diagnostics)
             for name, wrench in result.nodal_wrenches.items():
-                nodal[name].add_(wrench)
+                if name in nodal:
+                    nodal[name].add_(wrench)
+                else:
+                    # Interaction buffers may be reused. Never mutate or
+                    # return an alias of a contributor's own force storage.
+                    nodal[name] = NodalWrench(wrench.force.clone(), wrench.moment.clone())
             for name, force in result.generalized_forces.items():
                 forces[name].add_(force)
             if result.energy is not None:
@@ -209,12 +211,16 @@ class Simulation:
                 interaction_diagnostics[interaction.name] = result.diagnostics
         if batching:
             for group in groups:
-                projected=project_nodal_wrenches_batch(group,nodal)
+                entries=[(name,body) for name,body in zip(group.names,group.bodies) if name in nodal]
+                if not entries:
+                    continue
+                loaded=group if len(entries)==len(group.bodies) else BodyBatch(entries)
+                projected=project_nodal_wrenches_batch(loaded,nodal)
                 for name,force in projected.items():
                     forces[name].add_(force)
         else:
-            for name, body in self.system.bodies.items():
-                forces[name].add_(project_nodal_wrench(body, nodal[name]))
+            for name, wrench in nodal.items():
+                forces[name].add_(project_nodal_wrench(self.system.bodies[name], wrench))
         return forces, energies, interaction_diagnostics
 
     def step(self, step: int, diagnostics: bool = False) -> StepResult:

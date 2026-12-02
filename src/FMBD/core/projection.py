@@ -6,6 +6,8 @@ import torch
 
 from FMBD.core.body import Body
 from FMBD.core.forces import GeneralizedForce, NodalWrench
+from FMBD.core.reconstruction import _position_basis
+from FMBD.core.shared_basis import shared_map
 
 
 def project_nodal_wrench(body: Body, wrench: NodalWrench) -> GeneralizedForce:
@@ -23,8 +25,11 @@ def project_nodal_wrench(body: Body, wrench: NodalWrench) -> GeneralizedForce:
     rotation = torch.linalg.cross(rec.xrel, wrench.force, dim=1).sum(dim=0) + wrench.moment.sum(dim=0)
     force_local = wrench.force @ body.state.R
     moment_local = wrench.moment @ body.state.R
-    modal = torch.einsum("nim,ni->m", body.model.phi_pos, force_local)
-    modal = modal + torch.einsum("nim,ni->m", body.model.phi_rot, moment_local)
+    # phi_pos/phi_rot are interleaved, non-contiguous views. Einsum packs a
+    # full transposed basis twice on every call. Concatenating the small
+    # wrench instead lets GEMV consume the original contiguous 6N x m basis.
+    local = torch.cat((force_local, moment_local), dim=-1).reshape(-1)
+    modal = body.model.phi.T @ local
     return GeneralizedForce(translation=translation, rotation=rotation, modal=modal)
 
 
@@ -48,4 +53,24 @@ def project_nodal_wrenches_batch(group, wrenches):
     if group.shared:
         phi=phi.expand(len(group.bodies),*phi.shape)
     modal=torch.bmm(local[:,None],phi).squeeze(1)
+    return {name:GeneralizedForce(translation[i],rotation[i],modal[i]) for i,name in enumerate(group.names)}
+
+
+def project_position_forces(group, forces):
+    """Project a declared position-only force (exactly zero nodal moments).
+
+    This is a capability contract, never a GPU all-zero test or a truncation.
+    The canonical basis is packed once per model/mutation, not per step.
+    """
+    f=torch.stack([forces[name] for name in group.names])
+    xrel=torch.stack([body.reconstruction.xrel for body in group.bodies])
+    translation=f.sum(dim=1)
+    rotation=torch.linalg.cross(xrel,f,dim=-1).sum(dim=1)
+    local=torch.bmm(f,group.state('R')).reshape(len(group.bodies),-1)
+    plan=shared_map(group,_position_basis(group.bodies[0].model)) if group.shared else None
+    if plan is not None:
+        modal=plan.transpose(local)
+    else:
+        basis=_position_basis(group.bodies[0].model).expand(len(group.bodies),-1,-1) if group.shared else torch.stack([_position_basis(b.model) for b in group.bodies])
+        modal=torch.bmm(local[:,None],basis).squeeze(1)
     return {name:GeneralizedForce(translation[i],rotation[i],modal[i]) for i,name in enumerate(group.names)}

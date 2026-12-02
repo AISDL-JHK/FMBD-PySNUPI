@@ -191,3 +191,59 @@ must regain full observation coverage before freezing. Windows are checkpointed
 and policy changes are rejected on restart. Far-field MC/FPT, force parameters,
 time steps and the legacy all-pairs mode are unchanged. These are operational
 labels, not chemical binding-state or equilibrium guarantees.
+
+### GPU-resident linear-NMA execution (0.5)
+
+`GPUCellPairInteraction` and `CUDAGraphRunner` provide an opt-in fixed-topology
+CUDA FP64 path for many-body capture + Morse + capped Debye-Huckel dynamics.
+The ordinary Euler/midpoint Brownian integrator, all modes, full rigid mobility,
+thermal drift and per-body random draw order are retained. This is linear NMA
+(`-Kq`), not an implicit nonlinear FE, OU, mode truncation or larger time step.
+
+```python
+from FMBD import GPUCellPairInteraction, CUDAGraphRunner
+
+# Configure normal bodies, NMA integrator, protocol, and an explicit CUDA
+# torch.Generator first. bindings contains (body_a, node_a, body_b, node_b).
+system.add_interaction(GPUCellPairInteraction(
+    tuple(system.bodies), bindings, physics, skin_nm=2.0))
+simulation.initialize()
+runner = CUDAGraphRunner(simulation)
+runner.advance(1000)  # no CPU/GPU readback inside these 1000 numerical steps
+# State, RNG and geometry are current; it is now safe to publish/checkpoint.
+```
+
+The spatial hash rebuilds an exact Verlet CSR on the GPU only when the GPU
+maximum-displacement guard requires it. Hash collisions are checked, periodic
+cells are de-duplicated, native pairs are excluded from DH, and the original
+physical cutoff is tested on every force evaluation. There is no capped
+neighbor count: exceeding allocated CSR storage raises an error and the runner
+rolls back the entire block, including RNG. Increase `neighbor_capacity` on the
+interaction before retrying if necessary. Nonfinite coordinates likewise fail
+without accepting a partial block. List row order and warp reduction order
+are deterministic; comparison to older summation orders is at FP64 roundoff.
+
+For compatible bodies, shared FP64 matrix tiles can be reused across bodies. A
+one-time graph-timed comparison selects shared FP64 kernels or cuBLAS for
+each position/elasticity/mobility/noise map and batch size without drawing from the simulation RNG. Selection
+can differ across devices/processes; bitwise cross-device reproducibility is
+not promised. `CUDAGraphRunner(..., shared_basis=False)` disables this tuning.
+Full displacement and material frames are transparently lazy, not omitted;
+the tensor properties `reconstruction.U`, `Qlocal`, and `Qglobal` remain
+available for observers and ordinary beam/linker consumers.
+
+This runner currently requires at least two CUDA FP64 bodies, body batching,
+an explicit same-device generator, no resPOD/OU or nonlinear FE providers,
+and either this GPU pair interaction or no interactions. Other physics must
+use the ordinary `Simulation` path; it is explicitly rejected, never dropped.
+Topology/model/options/state-buffer changes invalidate capture. A system must
+not be mutated concurrently with an `advance()` block. Choose block boundaries
+at every required MC coupling/routing/docking/output event; this API does not
+authorize skipping those events. `step()` checks errors each step and runs
+normal observer scheduling; requested diagnostic steps use eager evaluation,
+including independent GPU diagnostic pair energies. Python scheduling, file
+I/O, errors and block-boundary checks remain host responsibilities.
+
+The general runtime also avoids projection for bodies that receive no nodal
+loads, and the scalar nodal projection no longer repacks the large basis each
+step. These optimizations preserve arbitrary moments and the CPU/autograd path.

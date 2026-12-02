@@ -31,6 +31,7 @@ _DEFAULT_CONFIG = dict(
     rng_checkpoint_schema='cupy_call_tape_v1', scenario='natural',
     rigid_mc_clusters_only=True, FMBD_all_member_DOF=True,
     dt_FMBD_ps=5., dt_near_MC_ps=10., OU=False,
+    fmbd_execution='eager',
     temperature_K=300., Mg_mM=20.,
 )
 _RESTART_OVERRIDES = frozenset((
@@ -170,6 +171,8 @@ def _validate_config(config):
             raise ValueError(f'The optimized preset fixes {key}={value!r}')
     if config['mc_backend'] not in ('gpu_resident_cluster_packets', 'gpu_batched_conservative_proposals'):
         raise ValueError('Unsupported optimized MC backend')
+    if config['fmbd_execution'] not in ('eager','cuda_graph'):
+        raise ValueError('fmbd_execution must be eager or cuda_graph')
     layout = ('packet_normal_keys_uniform_v1' if config['mc_backend'] == 'gpu_resident_cluster_packets'
               else 'sequential_conditional_v1')
     config['mc_rng_layout'] = layout
@@ -270,6 +273,8 @@ class CampaignAssemblySimulation:
                  docking_criteria=None, runtime_options=None, timings=True,
                  _ports=None, _flexible_setup=None, _dynamics_signature=None):
         requested = dict(config or {})
+        if requested.get('fmbd_execution')=='cuda_graph' and _flexible_setup is None:
+            raise ValueError('CUDA graph assembly requires explicit GPUCellPairInteraction flexible_setup')
         if _ports is not None:
             requested['ports'] = deepcopy(_ports)
             requested['dynamics_signature'] = _dynamics_signature

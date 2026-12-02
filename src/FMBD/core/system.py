@@ -15,6 +15,7 @@ class FMBDSystem:
     interactions: list[Any] = field(default_factory=list)
     batch_bodies: bool = True
     batch_linkers: bool = True
+    position_only_geometry: bool = False
 
     def add_body(self, name: str, body: Body) -> None:
         if name in self.bodies:
@@ -27,12 +28,12 @@ class FMBDSystem:
     def reconstruct_all(self) -> None:
         if not self.batch_bodies:
             for body in self.bodies.values():
-                reconstruct(body)
+                reconstruct(body,positions_only=self.position_only_geometry)
             return
         from FMBD.core.batching import grouped_bodies
         from FMBD.core.reconstruction import reconstruct_batch
         for group in grouped_bodies(self):
             if len(group.bodies)==1:
-                reconstruct(group.bodies[0])
+                reconstruct(group.bodies[0],positions_only=self.position_only_geometry)
             else:
-                reconstruct_batch(group)
+                reconstruct_batch(group,positions_only=self.position_only_geometry)

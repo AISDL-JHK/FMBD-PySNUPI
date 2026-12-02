@@ -22,6 +22,11 @@ class BodyBatch:
 
     def apply(self, name, vectors):
         matrix=self.model_tensor(name)
+        if self.shared and getattr(self,'_cuda_shared_basis',False) and matrix.is_contiguous():
+            from .shared_basis import shared_map
+            plan=shared_map(self,matrix,label=name)
+            if plan is not None:
+                return plan.forward(vectors)
         if self.shared:
             # Zero-stride expansion shares storage; batched GEMV avoids the
             # unfavorable skinny-GEMM layout of vectors @ tall_matrix.T.

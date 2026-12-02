@@ -31,6 +31,8 @@ from .observer import (
 )
 from .protocol import PiecewiseProtocol, SimulationContext
 from .simulation import Simulation, StepResult
+from .cuda_graph import CUDAGraphRunner
+from .interaction.gpu_pair import GPUCellPairInteraction
 from .constitutive import InternalForceModel
 
 __all__ = [
@@ -41,6 +43,8 @@ __all__ = [
     "Body",
     "BodyModel",
     "BodyState",
+    "CUDAGraphRunner",
+    "GPUCellPairInteraction",
     "CollectiveAxialTorsionInteraction",
     "DCDTrajectoryWriter",
     "DebyeHuckelInteraction",
