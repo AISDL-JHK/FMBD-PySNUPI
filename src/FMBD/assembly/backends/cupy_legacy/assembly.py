@@ -803,7 +803,11 @@ class Assembly:
         self.clusters={p[0]:old[p] if p in old else self.make_cluster(p) for p in parts}
 
     def output_system(self):
-        system=FMBDSystem()
+        # Output-only clones differ in chain metadata, not mechanics. A batch
+        # would stack 94 copies of the same 174 MB basis just to write a CIF.
+        # Scalar reconstruction shares the original basis and preserves every
+        # body's chain metadata without a multi-gigabyte temporary allocation.
+        system=FMBDSystem(batch_bodies=False)
         for i in range(self.n):
             metadata=dict(self.model.metadata)
             if metadata.get('snupy_topology') is not None:

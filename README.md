@@ -247,3 +247,5 @@ I/O, errors and block-boundary checks remain host responsibilities.
 The general runtime also avoids projection for bodies that receive no nodal
 loads, and the scalar nodal projection no longer repacks the large basis each
 step. These optimizations preserve arbitrary moments and the CPU/autograd path.
+Assembly structure exports reconstruct metadata-only model clones separately
+so chain labels do not cause a full basis copy per output body (0.5.1).
