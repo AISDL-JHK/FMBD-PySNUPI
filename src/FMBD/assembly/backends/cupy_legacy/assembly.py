@@ -679,7 +679,28 @@ class Assembly:
     def advance_mc_packet(self,end_ps):
         """Stop at the first endpoint handoff, FPT opportunity or output time."""
         if not hasattr(self,'_resident_cluster'):self._resident_cluster=ResidentClusterMC(self,POSE_CUDA)
-        out=self._resident_cluster.advance(steps=int(self.cfg.get('mc_packet_steps',64)),
+        runner=self._resident_cluster
+        devices=self.cfg.get('mc_prefetch_devices')
+        if devices is not None:
+            from .mc_prefetch import PrefetchedClusterMC
+            devices=tuple(int(d) for d in devices)
+            if not devices or devices[0]!=self.device:
+                raise ValueError('mc_prefetch_devices must start with the authoritative device')
+            runner.layout()
+            cached=getattr(self,'_prefetched_cluster',None)
+            if (cached is None or cached.engines[0] is not runner or
+                    cached.layout_signatures[0]!=runner.signature or
+                    tuple(cached.devices)!=devices or
+                    cached.chunk_steps!=int(self.cfg.get('mc_prefetch_chunk_steps',32))):
+                if cached is not None:cached.close()
+                cached=PrefetchedClusterMC.from_engine(runner,devices,
+                    chunk_steps=int(self.cfg.get('mc_prefetch_chunk_steps',32)))
+                self._prefetched_cluster=cached
+                self.event('mc_prefetch_initialized',devices=list(devices),
+                    chunk_steps=cached.chunk_steps,replicas=1,
+                    commit_gate='bitwise incoming pose/clock/persistent-cache match')
+            runner=cached
+        out=runner.advance(steps=int(self.cfg.get('mc_packet_steps',64)),
             end_ps=end_ps,output_at=self.next_mc_output_ps)
         self._record_mc_packet(out)
         self.stats['buffer_sweeps']+=out['buffer']
@@ -989,6 +1010,10 @@ class Assembly:
         finally:
             active_error=sys.exc_info()[1]
             finalization_errors=[]
+            prefetch=getattr(self,'_prefetched_cluster',None)
+            if prefetch is not None:
+                try:prefetch.close()
+                except BaseException as exc:finalization_errors.append(exc)
             state_consistent=bool(getattr(self,'_state_valid',True))
             checkpoint_preserved=(not state_consistent and (self.out/'restart.pt').is_file())
             # A partial MC/FMBD state must never replace the last good restart

@@ -142,6 +142,22 @@ def _validate_config(config):
         raise ValueError('seed and device must be nonnegative')
     if not 1 <= config['mc_packet_steps'] <= 256:
         raise ValueError('mc_packet_steps must be in [1, 256]')
+    devices=config.get('mc_prefetch_devices')
+    if devices is not None:
+        if (not isinstance(devices,(list,tuple)) or not 1<=len(devices)<=4 or
+                any(isinstance(d,bool) or not isinstance(d,(int,float)) or
+                    not math.isfinite(d) or int(d)!=d or d<0 for d in devices)):
+            raise ValueError('mc_prefetch_devices must contain 1..4 distinct nonnegative device integers')
+        devices=list(map(int,devices))
+        if len(set(devices))!=len(devices) or devices[0]!=config['device']:
+            raise ValueError('mc_prefetch_devices must be distinct and start with the authoritative device')
+        if config.get('mc_backend')!='gpu_resident_cluster_packets':
+            raise ValueError('MC prefetch requires gpu_resident_cluster_packets')
+        chunk=config.get('mc_prefetch_chunk_steps',32)
+        if isinstance(chunk,bool) or not isinstance(chunk,(int,float)) or not math.isfinite(chunk) or int(chunk)!=chunk or not 1<=chunk<=128:
+            raise ValueError('mc_prefetch_chunk_steps must be an integer in [1,128]')
+        config['mc_prefetch_devices']=devices
+        config['mc_prefetch_chunk_steps']=int(chunk)
     for key in ('box_nm', 'mc_output_us', 'dcd_publish_wall_s', 'publish_wall_s', 'checkpoint_wall_s', 'dcd_publish_min_interval_s'):
         value = float(config[key])
         if not math.isfinite(value) or value <= 0.:

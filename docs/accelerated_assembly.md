@@ -170,3 +170,44 @@ parallel scheduling must demonstrate end-to-end benefit and preserve all
 cross-component forces, the common physical clock, sequential Metropolis
 updates and joint FPT survival/first-event semantics. Independent replicas
 improve throughput, not the elapsed time of one trajectory.
+
+## Single-trajectory MC prefetch (0.5.4, experimental, opt-in)
+
+`mc_prefetch_devices=[0, 1]` and `mc_prefetch_chunk_steps=32` enable speculative
+execution of consecutive slices of **one** resident MC packet. The first
+device must be the simulation's authoritative `device`. The ordered device
+list accepts one to four distinct device indices; the initial hardware
+validation uses devices 0 and 1, not a claimed four-device scaling result.
+The default remains the original single-device path.
+
+The coordinator generates exactly the original three normal/key/uniform tape
+draws. A cheap free-move predictor estimates later slice starting poses and
+times. Every worker executes the original MC kernel on its own consecutive
+tape rows, including the original MH ordering, adaptive intervals and event
+gates. These are uncommitted future calculations, not independent replicas.
+
+A later slice is used only after its predicted incoming cluster/body poses
+and time match the authoritative predecessor, **and** the full initialized
+persistent cache is unchanged from its supplied starting cache. This gate
+includes neighbor slot assignment, valid ordered list entries, counts,
+reference coordinates and cached energies. Equal poses alone are insufficient:
+these caches can affect timestep selection and floating-point energy sums.
+Otherwise, subsequent work is discarded and the original engine recomputes
+the unused rows of the *same* tape. No timestep is enlarged, potential/cutoff
+is dropped or random variate redrawn to recover from a failed prediction.
+Cached mirrors are reused only after an exact cache comparison.
+
+Rigid-only worker mirrors hold frozen cluster geometry and mobility, not a
+duplicate FMBD system, ROM integration or output trajectory. Only the
+authoritative world owns the physical clock, RNG, outputs and checkpoint.
+Worker layouts are rebuilt after topology/occupancy/layout changes. Active
+FMBD intervals retain the existing single-device MC/FMBD coupling; this
+feature does not shard a flexible cluster or alter the FPT sampler/scheduler.
+The low-level `PrefetchedClusterMC` wrapper must be closed by its owner; the
+assembly runner does so on finalization.
+
+This preserves the existing discrete simulation path, not a new claim of
+continuous-time Brownian/first-passage exactness. Communication, cache checks,
+discarded speculation, layout setup and output must be included when measuring
+whole-run performance. High rejection/cache-rebuild rates can erase the gain.
+Short MC improvements do not demonstrate a 100 ms assembly finishing in a day.

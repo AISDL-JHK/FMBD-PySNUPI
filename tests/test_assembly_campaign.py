@@ -175,7 +175,17 @@ def test_all_packaged_cuda_source_strings_match_versioned_hashes():
     actual = {path.name: constants for path in BACKEND.glob('*.py')
               if (constants := _cuda_constants(path))}
     assert actual == CUDA_CONSTANT_SHA256
-    assert sum(map(len, actual.values())) == 11
+    assert sum(map(len, actual.values())) == 12
+
+
+@pytest.mark.parametrize('devices', [[], [1,0], [0,0], [0,1,2,3,4], [False,1], [0,1.5]])
+def test_invalid_mc_prefetch_device_selection_is_rejected(devices):
+    from copy import deepcopy
+    from FMBD.assembly.campaign import _DEFAULT_CONFIG, _validate_config
+    config=deepcopy(_DEFAULT_CONFIG)
+    config.update(device=0,mc_prefetch_devices=devices)
+    with pytest.raises(ValueError,match='mc_prefetch_devices'):
+        _validate_config(config)
 
 
 def test_helpers_have_no_archive_imports_or_install_directory_writes():

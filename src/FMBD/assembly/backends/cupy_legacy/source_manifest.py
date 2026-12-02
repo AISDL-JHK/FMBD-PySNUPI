@@ -16,6 +16,7 @@ CUDA_CONSTANT_SHA256 = {'assembly.py': {'POSE_CUDA': '171c0b2394be5d71b6817d9784
  'gpu_neighbor_list.py': {'CUDA': '3af5b7b2d67c5323e3ced5c123f8de1f7dd587f6bb775e6c192f1d71af1edc8c',
                           'CELL_CUDA': '556b0277e264c9cf6b04c21281572075e397b2ef58c61d911ffc5db77923661d'},
  'gpu_pair_energy.py': {'CUDA': 'a81b53ac8e410efa9352af32b0f55322367d8470547a9915dfa92dd152f17109'},
+ 'mc_prefetch.py': {'PREDICT_CUDA': '0ea918fd08d2eef0dd77adc0aa120ab085c95a38cb4b040ea80a8e855e9d9e12'},
  'resident_buffer.py': {'_CUDA': '26ed521562af283f39b8f46845bf6371e2d95b7391eafc73c7dda525a0b23e52'},
  'resident_cluster_mc.py': {'CUDA': '4a60fc439a0d3493e90d475169cfcae832888913bd32a79b1c41a19535d6d637'},
  'resident_dmc.py': {'CUDA': '01895f1d9603b905e7faaa38de246f09526a6a2340bdc4aaba98825aacd613db'},
