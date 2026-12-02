@@ -607,11 +607,41 @@ __device__ double rfree_point(const double* C,const double* R,const int* groups,
  int g=groups[body];const double* r=R+9*g;const double* y=nodes+3*(body*M+node);
  return r[3*q]*y[0]+r[3*q+1]*y[1]+r[3*q+2]*y[2]+C[3*g+q];
 }
+__device__ double rfree_cached_point(const double* C,const double* R,const int* groups,
+ const double* nodes,int body,int node,int q,int M,const double* cache){
+ return cache?cache[3*node+q]:rfree_point(C,R,groups,nodes,body,node,q,M);
+}
+// Disposable coordinates for domain-pair endpoints only. No proposal, list,
+// energy, reference, owner clock or canonical body position is changed here.
+extern "C" __global__ void cache_pair_pose_nodes(
+ const double* poses,const double* clock_info,const int* initial_ok,const int* pairs,
+ const int* groups,const double* nodes,double* output,int N,int G,int M,int P){
+ int step=blockIdx.y;long long item=(long long)blockIdx.x*RT+threadIdx.x;
+ if(!initial_ok[0]||step>(int)clock_info[0]||item>=(long long)P*6*M)return;
+ int v=item/(6*M),within=item%(6*M),side=within/(3*M),node=(within%(3*M))/3,q=within%3;
+ int pair=pairs[v],body=side?pair%N:pair/N;
+ const double* C=poses+(long long)step*12*G;const double* R=C+3*G;
+ output[(long long)step*P*6*M+item]=rfree_point(C,R,groups,nodes,body,node,q,M);
+}
+// Internal pairs retain all original handoff checks in the FULL domain
+// verifier. They are not inter-cluster MC energies and must not exhaust an
+// external-energy work/memory guard merely because a rigid aggregate grows.
+extern "C" __global__ void prepare_energy_pairs(
+ const int* domain_pairs,const int* domain_count,const int* groups,int* flags,
+ int* pairs,int* index,int* counts,int N){
+ int tid=threadIdx.x,size=domain_count[0];
+ for(int k=tid;k<N*N;k+=RT)index[k]=-1;
+ for(int v=tid;v<size;v+=RT){int pair=domain_pairs[v];flags[v]=groups[pair/N]!=groups[pair%N];}
+ __syncthreads();int kept=rcompact(flags,pairs,size,domain_pairs);
+ for(int v=tid;v<kept;v+=RT)index[pairs[v]]=v;
+ if(tid==0){counts[0]=kept;counts[1]=size;}
+}
 __device__ double rfree_minimum(const double* C,const double* R,const int* groups,const double* nodes,
- const int* list,int count,int i,int j,int M,const double* shift,double* scratch){
+ const int* list,int count,int i,int j,int M,const double* shift,double* scratch,
+ const double* ca=nullptr,const double* cb=nullptr){
  double md=RINF;
  for(int k=threadIdx.x;k<count;k+=RT){int pair=list[k];double square=0.;
-  for(int q=0;q<3;++q){double a=rfree_point(C,R,groups,nodes,i,pair/M,q,M),b=rfree_point(C,R,groups,nodes,j,pair%M,q,M);
+  for(int q=0;q<3;++q){double a=rfree_cached_point(C,R,groups,nodes,i,pair/M,q,M,ca),b=rfree_cached_point(C,R,groups,nodes,j,pair%M,q,M,cb);
    double d=b+shift[q]-a;square+=d*d;}md=fmin(md,square);}
  double value=rmin(md,scratch);return count?sqrt(value):10.5;
 }
@@ -695,10 +725,10 @@ extern "C" __global__ void verify_free_packet(
  const double* poses,const double* clock_info,const int* groups,const double* offsets,
  const double* orient,const double* initialc,const double* initialbr,const double* body_radius,
  const double* cluster_radius,const double* anchors,const double* envelopes,
- const double* local_boxes,const int* initial_ok,double* geometry,int* valid,int N,int G,double box,int events){
+ const double* local_boxes,const int* initial_ok,double* geometry,int* valid,int N,int G,double box,int events,int* geometry_valid){
  int step=blockIdx.x,tid=threadIdx.x,J=(int)clock_info[0];
- if(!initial_ok[0]){if(tid==0)valid[step]=0;return;}
- if(step>J){if(tid==0)valid[step]=1;return;}
+ if(!initial_ok[0]){if(tid==0)valid[step]=geometry_valid[step]=0;return;}
+ if(step>J){if(tid==0)valid[step]=geometry_valid[step]=1;return;}
  const double* C=poses+(long long)step*12*G;const double* R=C+3*G;
  bool escaped=false;double* geom=geometry+(long long)step*10*N;
  for(int i=tid;i<N;i+=RT){rfree_geometry(C,R,groups,offsets,orient,body_radius,local_boxes,initialc,initialbr,geom,i,step==0);
@@ -707,28 +737,29 @@ extern "C" __global__ void verify_free_packet(
  }
  int bad=__syncthreads_or(escaped);
  // The exact existing FPT gate must remain blocked BEFORE every proposal.
- // A failed/borderline witness discards the whole uncommitted prediction.
+ // A failed/borderline witness prevents certifying its next proposal.
  bool witness=!events||step==J;
  if(!witness)for(int k=tid;k<G*G;k+=RT){int i=k/G,j=k%G;if(i!=j){double d2=0.;
   for(int q=0;q<3;++q){double d=C[3*i+q]-C[3*j+q];d-=box*nearbyint(d/box);d2+=d*d;}
   double rho=.5*(sqrt(d2)-cluster_radius[i]-cluster_radius[j]-7.);
   witness|=rho<110.-1.e-9;}}
  int protected_walk=__syncthreads_or(witness);
- if(tid==0)valid[step]=!bad&&protected_walk;
+ if(tid==0){geometry_valid[step]=!bad;valid[step]=!bad&&protected_walk;}
 }
 extern "C" __global__ void verify_free_pairs(
  const double* geometry,const double* clock_info,const int* initial_ok,const int* pairs,const int* count,
  const int* slots,const int* counts,const int* lists,const double* refs,const double* energies,
  const double* poses,const int* groups,const double* nodes,
  const int* bp,const unsigned char* allowed,const unsigned char* freeports,
- int* zero_energy,int* valid,int* hit_flags,int N,int G,int M,int L,double box,double cutoff,double handoff,double fixed_h,int events,int energy_mode){
+ int* zero_energy,int* valid,int* hit_flags,int N,int G,int M,int L,double box,double cutoff,double handoff,double fixed_h,int events,int energy_mode,
+ const double* cached_nodes,int use_cache,int P,const int* energy_index,int record_zero){
  int step=blockIdx.x,tid=threadIdx.x,J=(int)clock_info[0];
  if(!initial_ok[0]||step>=J)return;
  const double* old=geometry+(long long)step*10*N;const double* next=old+10*N;
  const double* C=poses+(long long)step*12*G;const double* R=C+3*G;
  const double* nC=C+12*G;const double* nR=nC+3*G;
  __shared__ double scratch[RT],images[12];__shared__ int bad,short_step,need,hit,slot,current;
- if(energy_mode)for(int k=tid;k<N*N;k+=RT)hit_flags[(long long)step*N*N+k]=0;
+ if(energy_mode||record_zero)for(int v=tid;v<count[0];v+=RT)hit_flags[(long long)step*N*N+pairs[v]]=0;
  if(tid==0){bad=short_step=0;}__syncthreads();
  for(int v=0;v<count[0];++v){int pair=pairs[v],i=pair/N,j=pair%N;
   const double* a=old+10*i;const double* b=old+10*j;
@@ -748,13 +779,16 @@ extern "C" __global__ void verify_free_pairs(
    far&=rfree_box_far(ca,cb,box,fmax(6.,cutoff)+1.e-8);}
   need=current||(hit&&!far);if(need&&slot<0)bad=1;
   if(hit&&far)atomicExch(zero_energy+pair,1);
-  if(energy_mode)hit_flags[(long long)step*N*N+pair]=hit?(far?1:2):0;
+  if(energy_mode||record_zero)hit_flags[(long long)step*N*N+pair]=hit?(far?1:2):0;
   }__syncthreads();int failed_pair=bad,check_nodes=need;__syncthreads();if(failed_pair)break;if(!check_nodes)continue;
   if(tid<12){int u=tid/6,w=(tid/3)%2,q=tid%3;images[tid]=-box*nearbyint(((w?bb:b)[q]-(u?aa:a)[q])/box);}__syncthreads();
   const double* ref=refs+(long long)slot*6*M;double ma[2]={0.,0.},mb[4]={0.,0.,0.,0.},movea=0.,moveb=0.;
+  int work=use_cache?energy_index[pair]:0;
+  const double* ca=use_cache?cached_nodes+((long long)step*P+work)*6*M:nullptr;
+  const double* cb=ca?ca+3*M:nullptr;const double* na=ca?ca+(long long)P*6*M:nullptr;const double* nb=na?na+3*M:nullptr;
   for(int k=tid;k<M;k+=RT){double xa[2][3],xb[2][3];
-   for(int q=0;q<3;++q){xa[0][q]=rfree_point(C,R,groups,nodes,i,k,q,M);xa[1][q]=rfree_point(nC,nR,groups,nodes,i,k,q,M);
-    xb[0][q]=rfree_point(C,R,groups,nodes,j,k,q,M);xb[1][q]=rfree_point(nC,nR,groups,nodes,j,k,q,M);}
+   for(int q=0;q<3;++q){xa[0][q]=rfree_cached_point(C,R,groups,nodes,i,k,q,M,ca);xa[1][q]=rfree_cached_point(nC,nR,groups,nodes,i,k,q,M,na);
+    xb[0][q]=rfree_cached_point(C,R,groups,nodes,j,k,q,M,cb);xb[1][q]=rfree_cached_point(nC,nR,groups,nodes,j,k,q,M,nb);}
    for(int u=0;u<2;++u){double square=0.;for(int q=0;q<3;++q){double d=xa[u][q]-ref[3*k+q];square+=d*d;}ma[u]=fmax(ma[u],square);}
    double sqmove=0.;for(int q=0;q<3;++q){double d=xa[1][q]-xa[0][q];sqmove+=d*d;}movea=fmax(movea,sqmove);
    for(int choice=0;choice<4;++choice){double square=0.,shiftmove=0.;for(int q=0;q<3;++q){
@@ -765,7 +799,7 @@ extern "C" __global__ void verify_free_pairs(
   double am[2],bm[4];for(int u=0;u<2;++u)am[u]=sqrt(rmax(ma[u],scratch));
   for(int choice=0;choice<4;++choice)bm[choice]=sqrt(rmax(mb[choice],scratch));
   double da_move=sqrt(rmax(movea,scratch)),db_move=sqrt(rmax(moveb,scratch));
-  double md=rfree_minimum(C,R,groups,nodes,lists+(long long)slot*L,counts[slot],i,j,M,images,scratch);
+  double md=rfree_minimum(C,R,groups,nodes,lists+(long long)slot*L,counts[slot],i,j,M,images,scratch,ca,cb);
   bool port_bad=false;if(tid<BP&&allowed[BP*pair+tid])for(int choice=0;choice<4;++choice){double square=0.;
    const double* ac=choice/2?nC:C;const double* ar=choice/2?nR:R;
    const double* bc=choice%2?nC:C;const double* br=choice%2?nR:R;
@@ -775,16 +809,20 @@ extern "C" __global__ void verify_free_pairs(
   if(tid==0){for(int choice=0;choice<4;++choice)bad|=!(am[choice/2]+bm[choice]<2.-1.e-8);
    bool zero=!capture_bad&&(fmin(md,8.5)-da_move-db_move>cutoff+1.e-8);
    if(!energy_mode){bad|=!zero;if(hit)bad|=isfinite(energies[pair])&&energies[pair]!=0.;}
-   if(hit&&zero&&!bad){atomicExch(zero_energy+pair,1);if(energy_mode)hit_flags[(long long)step*N*N+pair]=1;}
+   if(hit&&zero&&!bad){atomicExch(zero_energy+pair,1);if(energy_mode||record_zero)hit_flags[(long long)step*N*N+pair]=1;}
    short_step|=current&&md<=8.5;}
   __syncthreads();if(bad)break;
  }
  if(tid==0){if(events&&fixed_h<=0.)bad|=clock_info[3]!=(short_step?1.e-5:.001);valid[step]&=!bad;}
 }
 extern "C" __global__ void free_packet_summary(
- const int* valid,const double* clock_info,double* summary,int K,const int* mh_info,int energy_mode,double begin,double end){
+ const int* valid,const double* clock_info,double* summary,int K,const int* mh_info,int energy_mode,double begin,double end,
+ const int* geometry_valid,int free_prefix){
  if(threadIdx.x)return;
- if(energy_mode){int J=mh_info[0],buffer=0;double clock=begin;
+ if(energy_mode||free_prefix){int J=0,buffer=0;double clock=begin;
+  if(energy_mode)J=mh_info[0];
+  else{int count=(int)clock_info[0];for(;J<count;++J)if(!valid[J]||!geometry_valid[J+1])break;}
+  if(J>0&&J==(int)clock_info[0]){summary[0]=2.;for(int q=0;q<3;++q)summary[1+q]=clock_info[q];return;}
   for(int step=0;step<J;++step){double h=fmin(clock_info[3],fmax(0.,(end-clock)/1.e6));clock+=h*1.e6;buffer+=h>1.e-5;}
   summary[0]=J>0;summary[1]=J;summary[2]=clock;summary[3]=buffer;
  }else{int ok=1;for(int k=0;k<=K;++k)ok&=valid[k];
@@ -797,7 +835,7 @@ extern "C" __global__ void speculative_pair_energies(
  const int* valid,const int* hit_flags,const int* pairs,const int* slots,const int* counts,
  const int* lists,const int* groups,const double* nodes,const int* port_index,
  const int* bp,const unsigned char* all_allowed,const double* bind,const double* p,
- double* output,int N,int G,int M,int L,int P,double box){
+ double* output,int N,int G,int M,int L,int P,double box,const double* cached_nodes,int use_cache){
  int step=blockIdx.x,v=blockIdx.y/4,choice=blockIdx.y%4,tid=threadIdx.x;
  int at=(step*P+v)*4+choice,J=(int)clock_info[0];
  if(!initial_ok[0]||step>=J||!valid[step]){if(tid==0)output[at]=RNAN;return;}
@@ -808,6 +846,8 @@ extern "C" __global__ void speculative_pair_energies(
  const double* old=poses+(long long)step*12*G;const double* next=old+12*G;
  const double* ac=choice/2?next:old;const double* ar=ac+3*G;
  const double* bc=choice%2?next:old;const double* br=bc+3*G;
+ const double* ca=use_cache?cached_nodes+((long long)(step+choice/2)*P+v)*6*M:nullptr;
+ const double* cb=use_cache?cached_nodes+((long long)(step+choice%2)*P+v)*6*M+3*M:nullptr;
  const double* ga=geometry+((long long)step+choice/2)*10*N+10*i;
  const double* gb=geometry+((long long)step+choice%2)*10*N+10*j;
  double image[3],shift[3],d2=0.;for(int q=0;q<3;++q){image[q]=box*nearbyint((gb[q]-ga[q])/box);shift[q]=-image[q];
@@ -817,7 +857,7 @@ extern "C" __global__ void speculative_pair_energies(
  const unsigned char* allowed=all_allowed+BP*pair;const int* list=lists+(long long)slot*L;
  double value=0.;
  for(int k=tid;k<counts[slot];k+=RT){int item=list[k],u=item/M,vv=item%M;double square=0.;
-  for(int q=0;q<3;++q){double xa=rfree_point(ac,ar,groups,nodes,i,u,q,M),xb=rfree_point(bc,br,groups,nodes,j,vv,q,M);
+  for(int q=0;q<3;++q){double xa=rfree_cached_point(ac,ar,groups,nodes,i,u,q,M,ca),xb=rfree_cached_point(bc,br,groups,nodes,j,vv,q,M,cb);
    double d=xb-image[q]-xa;square+=d*d;}
   double d=sqrt(square);
   if(d<=p[0]){int b=port_index[u];bool excluded=b>=0&&allowed[b]&&vv==bp[2*b+1];
@@ -825,7 +865,7 @@ extern "C" __global__ void speculative_pair_energies(
    if(!excluded){double r=fmax(d,p[1]);value+=(p[2]*exp(-p[3]*r)/r-p[4]+p[5]*fmax(p[1]-d,0.))/p[6];}}
  }
  if(tid<BP&&allowed[tid]){double square=0.;for(int q=0;q<3;++q){
-   double xa=rfree_point(ac,ar,groups,nodes,i,bp[2*tid],q,M),xb=rfree_point(bc,br,groups,nodes,j,bp[2*tid+1],q,M);
+   double xa=rfree_cached_point(ac,ar,groups,nodes,i,bp[2*tid],q,M,ca),xb=rfree_cached_point(bc,br,groups,nodes,j,bp[2*tid+1],q,M,cb);
    double d=xb-image[q]-xa;square+=d*d;}
   double d=sqrt(square);const double* b=bind+4*(tid%HP);
   value-=log1p(p[7]*exp(-.5*(d-b[0])*(d-b[0]))*rswitch(d,4.,6.));
@@ -835,16 +875,16 @@ extern "C" __global__ void speculative_pair_energies(
 extern "C" __global__ void verify_speculative_mh(
  const double* values,const double* initial_energy,const int* hit_flags,const int* pairs,
  const int* groups,const double* keys,const double* logu,const int* valid,
- const double* clock_info,double* cache_history,int* dirty_history,int* info,int N,int G,int K,int P){
+ const double* clock_info,double* cache_history,int* dirty_history,int* info,int N,int G,int K,int P,const int* geometry_valid){
  int tid=threadIdx.x;__shared__ int bad,permutation[RG],processed[RG],interacting[RG];
  if(tid==0){bad=0;info[0]=0;info[1]=info[2]=-1;info[3]=1;}
  for(int v=tid;v<P;v+=RT){cache_history[v]=initial_energy[pairs[v]];dirty_history[v]=0;}__syncthreads();
  int J=(int)clock_info[0];
  for(int step=0;step<J;++step){
   // A failed later prediction must not discard earlier verified sweeps.
-  // Requiring the next complete screen is conservative: uncertain boundary
-  // sweeps use the original sampler rather than crossing an unproved domain.
-  if(tid==0){bad=!valid[step]||!valid[step+1];if(bad){info[1]=step;info[3]=1;}}
+  // Certify this sweep's checks and its trial geometry, not the FOLLOWING
+  // sweep's timestep/reference/event conditions. Those get their own gate.
+  if(tid==0){bad=!valid[step]||!geometry_valid[step+1];if(bad){info[1]=step;info[3]=1;}}
   __syncthreads();if(bad)return;
   double* cache=cache_history+(long long)(step+1)*P;
   int* dirty=dirty_history+(long long)(step+1)*P;
@@ -883,6 +923,12 @@ extern "C" __global__ void commit_speculative_energies(
  const int* pairs,const double* cache,const int* dirty,double* energies,int P){
  int v=blockIdx.x*blockDim.x+threadIdx.x;if(v<P&&dirty[v])energies[pairs[v]]=cache[v];
 }
+extern "C" __global__ void commit_zero_prefix_energies(
+ const int* hit_flags,double* energies,int N,int J,const int* pairs,const int* count){
+ int v=blockIdx.x*blockDim.x+threadIdx.x;if(v>=count[0])return;int pair=pairs[v];
+ bool changed=false;for(int step=0;step<J;++step)changed|=hit_flags[(long long)step*N*N+pair]==1;
+ if(changed)energies[pair]=0.;
+}
 extern "C" __global__ void commit_free_packet(
  const double* poses,const int* groups,const double* offsets,const double* orient,
  double* C,double* R,double* c,double* br,double* energies,const int* zero_energy,int N,int G,int J,int write_zero){
@@ -907,7 +953,8 @@ class ResidentClusterMC:
     """
     def __init__(self, world, pose_cuda, *, geometry_bounds=True, fpt_witness=True,
                  displacement_bounds=True, trial_cells=None, verlet_guard=None,
-                 packet_domains=None, domain_padding_nm=8.,free_packets=None,energy_packets=None):
+                 packet_domains=None, domain_padding_nm=8.,free_packets=None,energy_packets=None,
+                 energy_node_cache=True,energy_node_cache_max_bytes=256*1024*1024,free_prefix_packets=None):
         self.w = world
         self.pose_cuda = pose_cuda
         if not 2<=world.n<=128:
@@ -925,6 +972,10 @@ class ResidentClusterMC:
         self.packet_domains = bool(world.n>=16 if packet_domains is None else packet_domains)
         self.free_packets = bool(world.n>=16 if free_packets is None else free_packets)
         self.energy_packets=bool(world.n>=16 if energy_packets is None else energy_packets)
+        self.energy_node_cache=bool(energy_node_cache)
+        self.free_prefix_packets=bool(world.n>=16 if free_prefix_packets is None else free_prefix_packets)
+        self.energy_node_cache_max_bytes=int(energy_node_cache_max_bytes)
+        if self.energy_node_cache_max_bytes<0:raise ValueError('Energy node cache budget must be nonnegative')
         self.domain_padding_nm = float(domain_padding_nm)
         if not math.isfinite(self.domain_padding_nm) or self.domain_padding_nm<0.:
             raise ValueError('Packet domain padding must be finite and nonnegative')
@@ -1054,7 +1105,7 @@ class ResidentClusterMC:
     def run_tape(self, noise, keys, uniform, *, end_ps=math.inf, output_at=math.inf,
                  fixed_h=0., events=True, trace=False):
         options=dict(end_ps=end_ps,output_at=output_at,fixed_h=fixed_h,events=events,trace=trace)
-        if not self.energy_packets or self.w.active:
+        if not (self.energy_packets or self.free_prefix_packets) or self.w.active:
             return self._run_tape_piece(noise,keys,uniform,**options)
         # Consume one supplied tape without recursive prediction calls or any
         # RNG redraw. The owner alone advances the externally visible clock.
@@ -1065,14 +1116,16 @@ class ResidentClusterMC:
                 if out['steps'] or out['reason'] or not K:parts.append(out)
                 at+=out['steps'];w.t_ps=out['time_ps']
                 if out['reason'] or at>=K:break
-                if not out.get('energy_prefix_stop'):
+                if not (out.get('energy_prefix_stop') or out.get('free_prefix_stop')):
                     raise RuntimeError('Incomplete resident packet without a recovery boundary')
+                recovery_kind='free' if out.get('free_prefix_stop') else 'energy'
                 # Replay only the first unverified sweep (including a real
                 # rejection/reference rebuild) before predicting its suffix.
                 out=self._run_tape_piece(noise[at:at+1],keys[at:at+1],uniform[at:at+1],
                     _use_prediction=False,**options)
                 parts.append(out);at+=out['steps'];w.t_ps=out['time_ps']
-                self.counters['energy_recovery_sweeps']=self.counters.get('energy_recovery_sweeps',0)+out['steps']
+                counter=recovery_kind+'_recovery_sweeps'
+                self.counters[counter]=self.counters.get(counter,0)+out['steps']
                 if out['reason'] or at>=K:break
                 if not out['steps']:raise RuntimeError('Resident recovery made no progress')
         finally:
@@ -1087,6 +1140,7 @@ class ResidentClusterMC:
         result['stage_cycles_scope']='sequential kernels only; excludes all prediction/energy/verification/commit kernels'
         result['speculative_energy_packet']=any(part.get('speculative_energy_packet',False) for part in parts)
         result['energy_prefix_stop']=False
+        result['free_prefix_stop']=False
         if trace:
             result['trace']=cp.concatenate([parts[0]['trace']]+[part['trace'][1:] for part in parts[1:]],axis=0)
         return result
@@ -1107,7 +1161,8 @@ class ResidentClusterMC:
         if not events and fixed_h<=0.:raise ValueError('A fixed MC interval is required without event screening')
         domains_ready=False
         if (_use_prediction and self.free_packets and self.packet_domains and self.geometry_bounds and
-                not w.active and K>=16 and (fixed_h>0. or float(self.params[8].get())<=15.625)):
+                not w.active and K>=(4 if self.energy_packets else 16) and
+                (fixed_h>0. or float(self.params[8].get())<=15.625)):
             self._prepare_packet_domains()
             domains_ready=True
             self.counters['free_packet_screens']=self.counters.get('free_packet_screens',0)+1
@@ -1116,7 +1171,7 @@ class ResidentClusterMC:
                 self.has_cached_energy((1,),(256,),(
                     self.domain_pairs,self.domain_count,self.energies,self.cached_energy_flag))
                 skip_free=bool(self.cached_energy_flag.get()[0])
-            if not skip_free:
+            if not skip_free and K>=16:
                 if not hasattr(self,'_free_packet'):
                     from .free_mc import CertifiedFreeMC
                     self._free_packet=CertifiedFreeMC(self)

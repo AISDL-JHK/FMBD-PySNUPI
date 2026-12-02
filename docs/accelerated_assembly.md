@@ -354,3 +354,47 @@ work. Qualification must include real rejections and reference rebuilds,
 full-tape cache/pose/RNG equivalence, and natural whole-wall cost. These are
 single-GPU MC optimizations, not removal of the global close-pair FPT gate or
 validation of a 100 ms/day assembly run.
+
+## Reused predicted coordinates and external energy work (0.5.8)
+
+Nonzero-energy packets can materialize the exact frozen-frame node transform
+once for each predicted pose and external domain-pair endpoint. The reference
+verifier and four old/trial energy choices reuse those FP64 values. Transform,
+periodic-image, native-exclusion, potential and strided reduction arithmetic
+are unchanged; this is not a compressed shape or a different propagator.
+
+The coordinate owner grows only as needed and is reused by shorter recovery
+suffixes. Its default live-buffer budget is 256 MiB (excluding allocator pool
+overhead). An oversized request or optional-buffer allocation failure keeps
+the on-the-fly exact transform path. `energy_node_cache=False` disables
+coordinate reuse without changing the energy sampler or noise tape.
+
+The 16-pair energy work guard now counts only pairs from DIFFERENT existing
+rigid clusters. Internal pairs cannot contribute inter-cluster MC energies
+and no longer exhaust this guard as rigid aggregates grow. The original FULL
+domain list remains authoritative for all internal/external docking-port,
+geometry, timestep and FPT checks. Temporary external pair indices and
+coordinates are disposable derived state, not new physical rigid merges,
+checkpoint state, neighbor lists or interaction cutoffs. Their compaction
+preserves the original relative pair order for sequential energy sums.
+
+Known nonzero-energy suffixes of at least four sweeps may use prediction;
+shorter/unknown/zero-energy work retains the existing bulk/free behavior.
+Every unverified row still goes through the original sampler. Qualification
+must include memory-budget/OOM fallback, short outputs and physical ends,
+real rejections, unequal body/group maps and aggregates with more than 16
+internal domain pairs. No global FPT scheduling/model change is included.
+
+For pure rigid worlds with at least 16 bodies, zero-energy prediction also retains the completed certified
+prefix of a zero-energy prediction. A domain/rotation validity certificate is
+separate from the NEXT sweep's reference, timestep, handoff and FPT checks:
+the latter must not discard an already completed safe sweep. The next original
+unverified row is replayed before predicting its suffix. A failure at row zero
+keeps the existing bulk fallback, rather than repeatedly predicting one row.
+Only zero-energy cache writes certified within the committed prefix are applied;
+flags from discarded future rows never change canonical caches. Fully verified
+packets reuse their original clock and union fast path. `free_prefix_packets=False`
+retains the previous all-or-nothing zero-energy prediction; worlds below 16 bodies
+retain that default unless explicitly enabled. `free_packets=False` disables
+both prediction paths. Prefix recovery introduces no larger Brownian step,
+new random draw, isotropic propagator or asynchronous FPT event.
