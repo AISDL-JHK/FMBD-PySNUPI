@@ -519,11 +519,17 @@ class Assembly:
         signature=(tuple(self.active_groups),tuple(sorted(self.bonds)))
         if signature==self.membership:return
         system=FMBDSystem()
+        use_views=bool(self.cfg.get('fmbd_execution','eager')=='cuda_graph' and
+                       getattr(self,'fmbd_world_views',True))
+        self._fmbd_bound_views={}
         for i in sorted(self.active):
-            body=Body(self.model,BodyState(q=torch_tensor(self.q[i].copy()),
-                     R=torch_tensor(self.R[i].copy()),c=torch_tensor(self.c[i].copy())),
+            state={field:torch_tensor(getattr(self,field)[i] if use_views else getattr(self,field)[i].copy())
+                   for field in ('q','R','c')}
+            body=Body(self.model,BodyState(**state),
                      dynamics=DynamicsOptions(pose_brownian=True,modal_brownian=True))
             system.add_body(f'u{i}',body)
+            if use_views:self._fmbd_bound_views[f'u{i}']={**state,
+                'y':torch_tensor(self.y[i]),'x':torch_tensor(self.xyz[i])}
         internal_force=None
         if self.flexible_setup is not None:
             internal_force=self.flexible_setup(self,system)
@@ -552,7 +558,10 @@ class Assembly:
         self._fmbd_graph=None
         if self.cfg.get('fmbd_execution','eager')=='cuda_graph':
             from FMBD.cuda_graph import CUDAGraphRunner
-            self._fmbd_graph=CUDAGraphRunner(self.sim)
+            outputs=({name:{field:row[field] for field in ('y','x')}
+                      for name,row in self._fmbd_bound_views.items()} if use_views else None)
+            self._fmbd_graph=CUDAGraphRunner(self.sim,geometry_outputs=outputs)
+        self._fmbd_sync_indices=cp.asarray(sorted(self.active),dtype=cp.int32)
         self.event('fmbd_system_built',groups=self.active_groups,n_bodies=len(self.active),n_modes=self.model.n_mode,
                    pose_brownian=True,modal_brownian=True,OU=False)
 
@@ -560,12 +569,20 @@ class Assembly:
         engine=getattr(self,'_batched_mc',None)
         if hasattr(engine,'current_energy'):engine.current_energy.clear()
         if hasattr(self,'_resident_cluster'):self._resident_cluster.invalidate()
-        for name,body in self.sim.system.bodies.items():
-            i=int(name[1:]);self.c[i]=cupy_tensor(body.state.c);self.R[i]=cupy_tensor(body.state.R)
-            self.q[i]=cupy_tensor(body.state.q);self.y[i]=cupy_tensor(body.reconstruction.y)
-            self.xyz[i]=cupy_tensor(body.reconstruction.x)
+        bindings=getattr(self,'_fmbd_bound_views',{})
+        shared=bool(bindings) and bindings.keys()==self.sim.system.bodies.keys() and all(
+            getattr(body.state if field in ('q','R','c') else body.reconstruction,field).data_ptr()==target.data_ptr()
+            for name,body in self.sim.system.bodies.items() for field,target in bindings[name].items())
+        # Observers/diagnostic eager steps may replace state or geometry.
+        # Fall back to the original copies if ANY registered view detached.
+        if not shared:
+            for name,body in self.sim.system.bodies.items():
+                i=int(name[1:]);self.c[i]=cupy_tensor(body.state.c);self.R[i]=cupy_tensor(body.state.R)
+                self.q[i]=cupy_tensor(body.state.q);self.y[i]=cupy_tensor(body.reconstruction.y)
+                self.xyz[i]=cupy_tensor(body.reconstruction.x)
         # Flexible shape changes invalidate the corresponding radius cache.
-        idx=cp.asarray(sorted(self.active),dtype=cp.int32)
+        idx=getattr(self,'_fmbd_sync_indices',None)
+        if idx is None:idx=cp.asarray(sorted(self.active),dtype=cp.int32)
         if idx.size:self.body_radii[idx]=cp.linalg.norm(self.y[idx],axis=2).max(axis=1)
 
     def advance_fmbd(self,common_dt_ps=10.):
@@ -944,7 +961,14 @@ class Assembly:
         self._advancing=False
         end_ps=math.inf if self.cfg['end_us'] is None else float(self.cfg['end_us'])*1.e6
         reason='time_reached';last_wall_output=last_checkpoint=time.perf_counter()
-        intervals=0
+        intervals=0;route_hint=None
+        # Disposable, run-local reuse only. A reason-0 resident endpoint has
+        # already screened ALL free native ports at this committed pose.
+        # Never carry this certificate across a new run(), any output hook,
+        # checkpoint hook, topology/FPT transition, or flexible interval.
+        reuse_route=bool(getattr(self,'reuse_mc_route',getattr(self,'n',0)>=16))
+        if reuse_route and not hasattr(self,'route_reuse_counters'):
+            self.route_reuse_counters=dict(certified=0,reused=0)
         try:
             while self.t_ps<end_ps-1.e-6:
                 if max_intervals is not None and intervals>=max_intervals:
@@ -953,7 +977,11 @@ class Assembly:
                 if wall_limit is not None and time.perf_counter()-self.started>=wall_limit:
                     reason='wall_limit';break
                 if (self.out/'stop_requested.txt').exists():reason='user_stop';break
-                gap,_=self.route()
+                if route_hint is not None and not self.active and getattr(self,'reuse_mc_route',reuse_route):
+                    gap=route_hint;self.route_reuse_counters['reused']+=1
+                else:
+                    gap,_=self.route()
+                route_hint=None
                 interval_start_ps=self.t_ps
                 # MC, FMBD, the common clock, and topology must commit as one
                 # interval. A failure may leave device arrays partially moved.
@@ -982,7 +1010,14 @@ class Assembly:
                     # old advance_far call would return False without RNG draws.
                     if not self.advance_singleton_search(end_ps):
                         if self.cfg.get('mc_backend')=='gpu_resident_cluster_packets':
-                            self.advance_mc_packet(end_ps)
+                            packet=self.advance_mc_packet(end_ps)
+                            if (reuse_route and isinstance(packet,dict) and
+                                    packet.get('reason')==0 and packet.get('steps',0)>0 and
+                                    packet.get('minimum_binding',-math.inf)>self.cfg['handoff_nm']+1.e-9 and
+                                    'gap' in packet and not math.isnan(packet['gap']) and
+                                    not self.active and not self.active_groups and
+                                    not getattr(self,'post_dock_relaxation',{})):
+                                route_hint=packet['gap'];self.route_reuse_counters['certified']+=1
                         elif not (gap>8.5 and self.advance_far(end_ps)):
                             h=1.e-5 if gap<=8.5 else min(.001,max(1.e-5,(.1*max(.05,gap-6.))**2/(4.*self.mc_diffusion_bound())))
                             h=min(h,(end_ps-self.t_ps)/1.e6)
@@ -990,11 +1025,14 @@ class Assembly:
                             if h>1.e-5:self.stats['buffer_sweeps']+=1
                     self._advancing=False
                     if self.t_ps>=self.next_mc_output_ps:
+                        route_hint=None
                         self.snapshot('MC');self.next_mc_output_ps=self.t_ps+float(self.cfg['mc_output_us'])*1.e6
                 if self.t_ps>interval_start_ps:intervals+=1
                 if time.perf_counter()-last_wall_output>=self.cfg.get('publish_wall_s',5.):
+                    route_hint=None
                     self.snapshot('FMBD' if self.active else 'MC');last_wall_output=time.perf_counter()
                 if time.perf_counter()-last_checkpoint>=self.cfg.get('checkpoint_wall_s',30.):
+                    route_hint=None
                     self.save_checkpoint();last_checkpoint=time.perf_counter()
             self.event('finish',reason=reason)
             return reason

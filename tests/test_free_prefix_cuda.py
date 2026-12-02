@@ -18,6 +18,17 @@ def test_free_prefix_default_policy_and_explicit_override(cuda,bodies,explicit):
     assert e.free_prefix_packets==(bodies>=16 if explicit is None else explicit)
 
 
+@pytest.mark.parametrize('bodies',[2,8,15,16,94,128])
+@pytest.mark.parametrize('explicit',[None,False,True])
+def test_energy_endpoint_default_policy_and_explicit_override(cuda,bodies,explicit):
+    from types import SimpleNamespace
+    from FMBD.assembly.backends.cupy_legacy.assembly import POSE_CUDA
+    from FMBD.assembly.backends.cupy_legacy.resident_cluster_mc import ResidentClusterMC
+    world=SimpleNamespace(n=bodies,port_size=6,device=0,model=SimpleNamespace(n_node=48))
+    e=ResidentClusterMC(world,POSE_CUDA,energy_endpoint_reuse=explicit)
+    assert e.energy_endpoint_reuse==(bodies>=16 if explicit is None else explicit)
+
+
 @pytest.mark.parametrize('case',['near_free','near_switch'])
 def test_disabling_free_packets_also_disables_prefix_prediction(cuda,case):
     cp=cuda;values=[];supplied=tape(cp,11751)

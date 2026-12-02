@@ -835,10 +835,14 @@ extern "C" __global__ void speculative_pair_energies(
  const int* valid,const int* hit_flags,const int* pairs,const int* slots,const int* counts,
  const int* lists,const int* groups,const double* nodes,const int* port_index,
  const int* bp,const unsigned char* all_allowed,const double* bind,const double* p,
- double* output,int N,int G,int M,int L,int P,double box,const double* cached_nodes,int use_cache){
+ double* output,int N,int G,int M,int L,int P,double box,const double* cached_nodes,int use_cache,int reuse_endpoints){
  int step=blockIdx.x,v=blockIdx.y/4,choice=blockIdx.y%4,tid=threadIdx.x;
  int at=(step*P+v)*4+choice,J=(int)clock_info[0];
  if(!initial_ok[0]||step>=J||!valid[step]){if(tid==0)output[at]=RNAN;return;}
+ // With unchanged lists/ports and an all-accepted prefix, old/old(step)
+ // is exactly trial/trial(step-1): same pose, image and reduction order.
+ // Keep an explicit NaN here so an accidental read cannot pass silently.
+ if(reuse_endpoints&&choice==0&&step>0){if(tid==0)output[at]=RNAN;return;}
  int pair=pairs[v],flag=hit_flags[(long long)step*N*N+pair];
  if(flag<2){if(tid==0)output[at]=0.;return;}
  int i=pair/N,j=pair%N,slot=slots[pair];
@@ -875,7 +879,7 @@ extern "C" __global__ void speculative_pair_energies(
 extern "C" __global__ void verify_speculative_mh(
  const double* values,const double* initial_energy,const int* hit_flags,const int* pairs,
  const int* groups,const double* keys,const double* logu,const int* valid,
- const double* clock_info,double* cache_history,int* dirty_history,int* info,int N,int G,int K,int P,const int* geometry_valid){
+ const double* clock_info,double* cache_history,int* dirty_history,int* info,int N,int G,int K,int P,const int* geometry_valid,int reuse_endpoints){
  int tid=threadIdx.x;__shared__ int bad,permutation[RG],processed[RG],interacting[RG];
  if(tid==0){bad=0;info[0]=0;info[1]=info[2]=-1;info[3]=1;}
  for(int v=tid;v<P;v+=RT){cache_history[v]=initial_energy[pairs[v]];dirty_history[v]=0;}__syncthreads();
@@ -896,7 +900,8 @@ extern "C" __global__ void verify_speculative_mh(
   if(tid==0){
    for(int v=0;v<P;++v){int pair=pairs[v],flag=hit_flags[(long long)step*N*N+pair];
     if(flag==1){cache[v]=0.;dirty[v]=1;}
-    else if(flag==2){interacting[groups[pair/N]]=interacting[groups[pair%N]]=1;double exact=values[(step*P+v)*4];
+    else if(flag==2){interacting[groups[pair/N]]=interacting[groups[pair%N]]=1;
+     double exact=values[((reuse_endpoints&&step>0?(step-1):step)*P+v)*4+(reuse_endpoints&&step>0?3:0)];
      if(!isfinite(exact)){bad=1;info[3]=4;break;}
      if(isnan(cache[v]))cache[v]=exact;
      else if(__double_as_longlong(cache[v])!=__double_as_longlong(exact)){bad=1;info[3]=2;break;}}
@@ -954,7 +959,8 @@ class ResidentClusterMC:
     def __init__(self, world, pose_cuda, *, geometry_bounds=True, fpt_witness=True,
                  displacement_bounds=True, trial_cells=None, verlet_guard=None,
                  packet_domains=None, domain_padding_nm=8.,free_packets=None,energy_packets=None,
-                 energy_node_cache=True,energy_node_cache_max_bytes=256*1024*1024,free_prefix_packets=None):
+                 energy_node_cache=True,energy_node_cache_max_bytes=256*1024*1024,free_prefix_packets=None,
+                 energy_endpoint_reuse=None):
         self.w = world
         self.pose_cuda = pose_cuda
         if not 2<=world.n<=128:
@@ -973,6 +979,7 @@ class ResidentClusterMC:
         self.free_packets = bool(world.n>=16 if free_packets is None else free_packets)
         self.energy_packets=bool(world.n>=16 if energy_packets is None else energy_packets)
         self.energy_node_cache=bool(energy_node_cache)
+        self.energy_endpoint_reuse=bool(world.n>=16 if energy_endpoint_reuse is None else energy_endpoint_reuse)
         self.free_prefix_packets=bool(world.n>=16 if free_prefix_packets is None else free_prefix_packets)
         self.energy_node_cache_max_bytes=int(energy_node_cache_max_bytes)
         if self.energy_node_cache_max_bytes<0:raise ValueError('Energy node cache budget must be nonnegative')

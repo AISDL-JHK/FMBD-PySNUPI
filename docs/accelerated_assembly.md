@@ -398,3 +398,40 @@ retains the previous all-or-nothing zero-energy prediction; worlds below 16 bodi
 retain that default unless explicitly enabled. `free_packets=False` disables
 both prediction paths. Prefix recovery introduces no larger Brownian step,
 new random draw, isotropic propagator or asynchronous FPT event.
+
+## Additional exact reuse (0.5.9)
+
+Private `world.reuse_mc_route=True` permits run-local reuse of a reason-zero,
+nonempty resident endpoint's no-handoff certificate. The native minimum must
+exceed the original threshold by its existing numerical margin, and there
+must be no active group or pending post-dock relaxation. Other event reasons,
+FPT transitions and flexible intervals use the original route. Every output
+or checkpoint hook discards the certificate, as does returning from `run()`.
+It defaults on for at least 16 bodies; `world.reuse_mc_route=False` disables it. The derived
+routing sparse cache may be materialized less often; canonical resident MC
+energies, references, lists, clocks, noise and per-packet states must match.
+
+`energy_endpoint_reuse=True` omits the duplicated old/old energy
+of later predicted sweeps. In an all-accepted, unchanged-list prefix it is
+the preceding trial/trial energy, with identical poses, periodic images,
+native exclusions, FP64 expressions and reduction order. The initial old/old
+is still recomputed and checked against the canonical incoming cache. A
+rejection or reference/port uncertainty stops the prefix and the unchanged
+sampler consumes the next original tape row; a new suffix starts with a fresh
+initial old/old check. Skipped output slots explicitly contain NaN, so any
+unintended consumer fails rather than reading an uninitialized value. This
+option defaults on for at least 16 bodies, with an explicit false override.
+
+The private `world.fmbd_world_views=True` graph path binds
+BodyState q/R/c and reconstructed y/x to the corresponding packed global GPU
+views. `CUDAGraphRunner(..., geometry_outputs=...)` accepts disjoint contiguous
+matching-device/dtype y/x buffers for every body, rejects overlap with model
+or state storage, and includes output identities in graph invalidation.
+Captured numerical expressions, noise draws, checks and shape-radius arithmetic
+are unchanged. Outputs and state aliases are restored transactionally on a
+failed prepare/replay, including RNG restoration. The hybrid driver skips its
+second set of per-body copies only while EVERY state/geometry pointer still
+matches; diagnostic/observer detachment falls back to the original copies.
+This defaults on for the graph hybrid driver; `world.fmbd_world_views=False`
+retains the original copies. Eager integration is unchanged. A cold CUDA compilation cost must be recorded separately
+from warmed steady integration; neither is hidden by a short isolated timing.

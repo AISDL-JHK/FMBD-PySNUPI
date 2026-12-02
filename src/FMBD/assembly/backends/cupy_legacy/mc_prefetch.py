@@ -224,7 +224,8 @@ class PrefetchedClusterMC:
                     verlet_guard=root.verlet_guard,packet_domains=root.packet_domains,
                     domain_padding_nm=root.domain_padding_nm,free_packets=root.free_packets,
                     energy_packets=root.energy_packets,energy_node_cache=root.energy_node_cache,
-                    energy_node_cache_max_bytes=root.energy_node_cache_max_bytes,free_prefix_packets=root.free_prefix_packets)
+                    energy_node_cache_max_bytes=root.energy_node_cache_max_bytes,free_prefix_packets=root.free_prefix_packets,
+                    energy_endpoint_reuse=root.energy_endpoint_reuse)
                 engine.layout()
                 # Mirror construction uses its default stream. Finish these
                 # static uploads before the worker's nonblocking stream reads.

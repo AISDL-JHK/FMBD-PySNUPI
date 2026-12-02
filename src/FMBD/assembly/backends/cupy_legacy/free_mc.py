@@ -123,11 +123,11 @@ class CertifiedFreeMC:
                 self.poses,self.geometry,self.clock_info,self.initial_ok,self.valid,self.hit_flags,
                 self.work_pairs,e.slots,e.counts,e.lists,e.group,b.nodes,e.port_index,e.bp,e.allowed,
                 e.bind,e.params,self.values,np.int32(w.n),np.int32(g),np.int32(w.model.n_node),
-                np.int32(e.list_stride),np.int32(P),np.float64(w.box),self.cached_nodes,np.int32(use_cache)))
+                np.int32(e.list_stride),np.int32(P),np.float64(w.box),self.cached_nodes,np.int32(use_cache),np.int32(e.energy_endpoint_reuse)))
             self.metropolis((1,),(256,),(
                 self.values,e.energies,self.hit_flags,self.work_pairs,e.group,keys,logu,self.valid,
                 self.clock_info,self.cache,self.dirty,self.mh_info,
-                np.int32(w.n),np.int32(g),np.int32(K),np.int32(P),self.geometry_valid))
+                np.int32(w.n),np.int32(g),np.int32(K),np.int32(P),self.geometry_valid,np.int32(e.energy_endpoint_reuse)))
         self.summarize((1,),(32,),(self.valid,self.clock_info,self.summary,np.int32(K),self.mh_info,
             np.int32(self.energy),np.float64(w.t_ps),np.float64(end_ps),self.geometry_valid,np.int32(zero_prefix)))
         valid,steps,clock,buffer=cp.asnumpy(self.summary);steps=int(steps)
