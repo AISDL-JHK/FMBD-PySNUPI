@@ -67,6 +67,35 @@ def test_small_models_keep_existing_gpu_builder(cuda):
     assert int(backend.counts[0].get()) == m*m
 
 
+@pytest.mark.parametrize('case', ['random', 'empty', 'wide_fallback'])
+def test_routing_sparse_builder_matches_dense_including_order(cuda, case):
+    cp = cuda
+    from FMBD.assembly.backends.cupy_legacy.gpu_neighbor_list import SparsePairBuilder
+    xyz = np.random.default_rng(94).uniform(-80., 80., (2, 4096, 3))
+    if case == 'empty':
+        xyz[1] += 500.
+    elif case == 'wide_fallback':
+        xyz[1, 0, 0] = 3.e7
+    xa, xb = cp.asarray(xyz[0]), cp.asarray(xyz[1])
+    fast, reference = SparsePairBuilder(), SparsePairBuilder(use_cells=False)
+    actual, expected = fast.build(xa, xb), reference.build(xa, xb)
+    for a, b in zip(actual, expected):
+        np.testing.assert_array_equal(a.get(), b.get())
+    assert fast.cell_rebuilds == (case != 'wide_fallback')
+
+
+def test_cell_builder_boundary_geometry_and_empty_input(cuda):
+    cp = cuda
+    from FMBD.assembly.backends.cupy_legacy.gpu_neighbor_list import CellNeighborBuilder, SparsePairBuilder
+    x = cp.asarray([[0., 0., 0.], [10.5, 0., 0.]])
+    y = cp.asarray([[np.nextafter(10.5, 0.), 0., 0.], [np.nextafter(21., np.inf), 0., 0.]])
+    pairs = CellNeighborBuilder().build(x, y)
+    expected = cp.flatnonzero(cp.sum((x[:, None]-y[None])**2, axis=2).ravel() <= 110.25)
+    np.testing.assert_array_equal(pairs.get(), expected.get())
+    a, b = SparsePairBuilder().build(cp.empty((0, 3)), cp.empty((0, 3)))
+    assert len(a) == len(b) == 0 and a.dtype == cp.int64
+
+
 def _world(cp, case):
     from FMBD.assembly.backends.cupy_legacy.assembly import Assembly, PairEnergy
     from test_accelerated_ports_cuda import make_world

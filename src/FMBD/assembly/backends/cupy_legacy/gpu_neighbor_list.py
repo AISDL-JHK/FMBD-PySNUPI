@@ -130,7 +130,7 @@ class CellNeighborBuilder:
     cutoff arithmetic, references, pair ordering and Verlet skin are unchanged.
     Storage is O(m + retained pairs), including for an empty neighbor list.
     """
-    def __init__(self, backend):
+    def __init__(self, backend=None):
         self.backend = backend
         self.module = cp.RawModule(code=CELL_CUDA,
                                    options=('--std=c++11', '--fmad=false'))
@@ -142,13 +142,33 @@ class CellNeighborBuilder:
         xa = w.xyz[i]
         shift = -w.box * cp.rint((w.c[j]-w.c[i])/w.box)
         xb = cp.ascontiguousarray(w.xyz[j]+shift)
-        origin, maximum = xb.min(axis=0), xb.max(axis=0)
-        cells = cp.floor((xb-origin)/10.5).astype(cp.int64)
-        if bool(cp.any(cells >= 2**21).get()):
-            # Encoding is bounded, not periodically wrapped. Huge/unsupported
-            # shapes must fall back, never alias different spatial cells.
+        pairs = self.build(xa, xb)
+        if pairs is None:
             dense_rebuild(backend, i, j, slot)
             return
+        required = int(pairs.size)
+        if hasattr(backend, 'resize_lists'):
+            backend.resize_lists(required)
+        elif required > backend.lists.shape[1]:
+            raise RuntimeError('Neighbor output capacity exhausted')
+        backend.lists[slot, :required] = pairs
+        backend.counts[slot] = required
+        backend.refs[slot, :3*m] = xa.ravel()
+        backend.refs[slot, 3*m:] = xb.ravel()
+
+    def build(self, xa, xb):
+        """Return sorted flat pair IDs, or None for unencodable coordinates.
+
+        Both inputs already use the caller's selected periodic image. Sharing
+        this discovery with routing avoids a separate quadratic flag array.
+        """
+        m = len(xa)
+        origin, maximum = xb.min(axis=0), xb.max(axis=0)
+        cells = cp.floor((xb-origin)/10.5).astype(cp.int64)
+        if bool(cp.any((cells < 0) | (cells >= 2**21)).get()):
+            # Encoding is bounded, not periodically wrapped. Huge/unsupported
+            # shapes must fall back, never alias different spatial cells.
+            return None
         keys = (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
         order = cp.argsort(keys)
         keys = cp.ascontiguousarray(keys[order])
@@ -162,18 +182,12 @@ class CellNeighborBuilder:
         offsets[0] = 0
         offsets[1:] = cp.cumsum(counts, dtype=cp.int64)
         required = int(offsets[-1].get())
-        if hasattr(backend, 'resize_lists'):
-            backend.resize_lists(required)
-        elif required > backend.lists.shape[1]:
-            raise RuntimeError('Neighbor output capacity exhausted')
         if required:
             pairs = cp.empty(required, dtype=cp.int32)
             self.query(((m+127)//128,), (128,),
                        (*arguments, offsets, pairs, np.int32(1)))
-            backend.lists[slot, :required] = cp.sort(pairs)
-        backend.counts[slot] = required
-        backend.refs[slot, :3*m] = xa.ravel()
-        backend.refs[slot, 3*m:] = xb.ravel()
+            return cp.sort(pairs)
+        return cp.empty(0, dtype=cp.int32)
 
 
 def dense_rebuild(backend, i, j, slot):
@@ -254,17 +268,33 @@ class SparsePairBuilder:
     """Multi-block discovery without an (m,m,3) FP64 distance tensor.
 
     Stable ascending flattened indices preserve sparse energy reduction order.
-    Only flags occupy O(m²) bytes; the retained index list is compact.
+    Large bodies share the cell search used by resident MC. The original
+    quadratic byte flags remain available for small/unencodable geometries.
     """
-    def __init__(self):
+    def __init__(self, *, use_cells=True):
         self.module=cp.RawModule(code=CUDA,options=('--std=c++11','--fmad=false'))
         self.flag=self.module.get_function('neighbor_flags')
         self.m=None
+        self.use_cells=bool(use_cells)
+        self.cell_builder=None
+        self.cell_rebuilds=0
 
     def build(self, xa, xb):
         m=len(xa)
         if xa.shape!=(m,3) or xb.shape!=(m,3) or m*m>2**31-1:
             raise ValueError('Unsupported homogeneous pair geometry')
+        if m == 0:
+            return cp.empty(0, dtype=cp.int64), cp.empty(0, dtype=cp.int64)
+        if (self.use_cells and m >= 4096
+                and xa.dtype == cp.float64 and xb.dtype == cp.float64
+                and xa.flags.c_contiguous and xb.flags.c_contiguous):
+            if self.cell_builder is None:
+                self.cell_builder=CellNeighborBuilder()
+            pairs=self.cell_builder.build(xa,xb)
+            if pairs is not None:
+                self.cell_rebuilds+=1
+                pairs=pairs.astype(cp.int64)
+                return pairs//m,pairs%m
         if self.m!=m:
             self.m=m;self.blocks=(m*m+1023)//1024
             self.flags=cp.empty(m*m,dtype=cp.uint8)
