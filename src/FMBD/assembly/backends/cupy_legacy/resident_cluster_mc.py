@@ -49,6 +49,8 @@ struct RC {
  const int* bp;const unsigned char* allowed;const unsigned char* freeports;const double* bind;const double* p;
  int* slots;int* counts;int* lists;double* refs;int* used;int* error;int* request;double* scratch;int* current_valid;int* trial_valid;
  const double* local_boxes;double* boxes;double* trial_boxes;const int* port_index;
+ int hash_size,bitmap_words;int* hash_heads;int* hash_ends;int* hash_next;int* hash_cells;
+ unsigned int* trial_bitmap;int* trial_stats;
 };
 // Bounds are in the cluster's frozen reference frame, not an approximate
 // fitted rod/capsule. abs(R)*extent encloses every node even after roundoff
@@ -154,6 +156,69 @@ __device__ double rdist(RC& z,int i,int j,int u,int v,int moved){
  const double* ca=(aa?z.tc:z.c)+3*i;const double* cb=(bb?z.tc:z.c)+3*j;
  double d2=0.;for(int q=0;q<3;++q){double d=b[q]-z.box*nearbyint((cb[q]-ca[q])/z.box)-a[q];d2+=d*d;}return d2;
 }
+__device__ unsigned int rcell_hash(int x,int y,int z){
+ return ((unsigned int)x*73856093u)^((unsigned int)y*19349663u)^((unsigned int)z*83492791u);
+}
+// A trial rebuild must not change either the in-flight MH state or its
+// summation order. A cell hash discovers exact candidates; a transposed
+// bitmap emits precisely the original k=tid,tid+256,... list ordering.
+// The bitmap costs m*m/8 bytes once per MC engine, not a dense FP64 tensor.
+__device__ __noinline__ bool rbuild_cells(RC& z,const double* xa,const double* xb,
+                                         const double* shift,int slot,int* list,double* ref){
+ int tid=threadIdx.x,invalid=0;
+ for(int v=tid;v<z.m;v+=RT)for(int q=0;q<3;++q){
+  double b=(xb[3*v+q]+shift[q])/10.5,a=xa[3*v+q]/10.5;
+  if(!isfinite(a)||!isfinite(b)||fabs(a)>=536870910.||fabs(b)>=536870910.)invalid=1;
+  else z.hash_cells[3*v+q]=(int)floor(b);
+ }
+ // Unencodable shapes use the original builder, never an aliased cell key.
+ if(__syncthreads_or(invalid))return false;
+ for(int k=tid;k<z.hash_size;k+=RT)z.hash_heads[k]=0;
+ for(int k=tid;k<RT*z.bitmap_words;k+=RT)z.trial_bitmap[k]=0u;
+ __syncthreads();
+ for(int v=tid;v<z.m;v+=RT){const int* c=z.hash_cells+3*v;
+  unsigned int bucket=rcell_hash(c[0],c[1],c[2])&(z.hash_size-1);
+  atomicAdd(z.hash_heads+bucket,1);
+ }__syncthreads();
+ // Contiguous bucket storage avoids a dependent global pointer chase for
+ // every candidate. Atomics may permute nodes, but bitmap emission below
+ // restores the exact original list order independently of insertion order.
+ __shared__ int prefix[RT];
+ int chunk=(z.hash_size+RT-1)/RT,begin=tid*chunk,end=min(z.hash_size,begin+chunk),count=0;
+ for(int k=begin;k<end;++k)count+=z.hash_heads[k];prefix[tid]=count;__syncthreads();
+ if(tid==0){int total=0;for(int q=0;q<RT;++q){int value=prefix[q];prefix[q]=total;total+=value;}}__syncthreads();
+ int offset=prefix[tid];for(int k=begin;k<end;++k){int value=z.hash_heads[k];z.hash_heads[k]=offset;z.hash_ends[k]=offset;offset+=value;}
+ __syncthreads();
+ for(int v=tid;v<z.m;v+=RT){const int* c=z.hash_cells+3*v;
+  unsigned int bucket=rcell_hash(c[0],c[1],c[2])&(z.hash_size-1);
+  z.hash_next[atomicAdd(z.hash_ends+bucket,1)]=v;
+ }__syncthreads();
+ for(int u=tid;u<z.m;u+=RT){int low[3],high[3];
+  for(int q=0;q<3;++q){double a=xa[3*u+q];
+   double pad=1.e-9+128.*2.2204460492503131e-16*(fabs(a)+10.5);
+   low[q]=(int)floor((a-10.5-pad)/10.5);high[q]=(int)floor((a+10.5+pad)/10.5);}
+  for(int cx=low[0];cx<=high[0];++cx)for(int cy=low[1];cy<=high[1];++cy)for(int cz=low[2];cz<=high[2];++cz){
+   unsigned int bucket=rcell_hash(cx,cy,cz)&(z.hash_size-1);
+   for(int at=z.hash_heads[bucket];at<z.hash_ends[bucket];++at){int v=z.hash_next[at];
+    const int* c=z.hash_cells+3*v;if(c[0]!=cx||c[1]!=cy||c[2]!=cz)continue;
+    double square=0.;for(int q=0;q<3;++q){double d=xb[3*v+q]+shift[q]-xa[3*u+q];square+=d*d;}
+    if(square<=110.25){int pair=u*z.m+v,owner=pair%RT,column=pair/RT;
+     atomicOr(z.trial_bitmap+(column/32)*RT+owner,1u<<(column%32));}
+   }
+  }
+ }__syncthreads();
+ count=0;
+ for(int word=0;word<z.bitmap_words;++word)count+=__popc(z.trial_bitmap[word*RT+tid]);
+ prefix[tid]=count;__syncthreads();
+ if(tid==0){int total=0;for(int q=0;q<RT;++q){int value=prefix[q];prefix[q]=total;total+=value;}
+  if(total>z.L){*z.error=3;z.request[0]=total;}else z.counts[slot]=total;
+ }__syncthreads();if(*z.error)return true;
+ int pos=prefix[tid];
+ for(int word=0;word<z.bitmap_words;++word){unsigned int bits=z.trial_bitmap[word*RT+tid];
+  while(bits){int bit=__ffs(bits)-1;list[pos++]=(word*32+bit)*RT+tid;bits&=bits-1u;}}
+ for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}
+ __syncthreads();return true;
+}
 __device__ double rpair(RC& z,int i,int j,int moved,bool energy,double* minimum){
  int tid=threadIdx.x;rpair_nodes(z,i,j,z.C,z.R,false);bool aa=z.group[i]==moved&&moved>=0,bb=z.group[j]==moved&&moved>=0;
  const double* xa=(aa?z.tx:z.x)+3*i*z.m;const double* xb=(bb?z.tx:z.x)+3*j*z.m;
@@ -175,8 +240,12 @@ __device__ double rpair(RC& z,int i,int j,int moved,bool energy,double* minimum)
   if(tid==0)build=sqrt(am)+sqrt(bm)>2.;__syncthreads();}
  if(build&&moved<0){if(tid==0){*z.error=2;z.request[0]=i;z.request[1]=j;z.request[2]=slot;}__syncthreads();return RNAN;}
  int* list=z.lists+(long long)slot*z.L;
+#if USE_TRIAL_CELLS
+ if(build&&z.hash_size){bool built=rbuild_cells(z,xa,xb,shift,slot,list,ref);
+  if(tid==0&&built){++z.trial_stats[0];build=0;}__syncthreads();if(*z.error)return RNAN;}
+#endif
  if(build){int count=0;for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)++count;
-  prefix[tid]=count;__syncthreads();if(tid==0){int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}z.counts[slot]=sum;if(sum>z.L){*z.error=3;z.request[0]=sum;}}__syncthreads();
+  prefix[tid]=count;__syncthreads();if(tid==0){++z.trial_stats[1];int sum=0;for(int q=0;q<RT;++q){int v=prefix[q];prefix[q]=sum;sum+=v;}if(sum>z.L){*z.error=3;z.request[0]=sum;}else z.counts[slot]=sum;}__syncthreads();
   if(*z.error)return RNAN;
   int pos=prefix[tid];for(int k=tid;k<z.m*z.m;k+=RT)if(rdist(z,i,j,k/z.m,k%z.m,moved)<=110.25)list[pos++]=k;
   for(int k=tid;k<3*z.m;k+=RT){ref[k]=xa[k];ref[3*z.m+k]=xb[k]+shift[k%3];}__syncthreads();}
@@ -204,7 +273,8 @@ extern "C" __global__ void cluster_packet(
  double* trialC,double* trialR,int* pairflags,
  const double* noise,const double* keys,const double* logu,int K,int N,int M,int G,int E,int L,
  double box,double begin,double end,double output_at,double handoff,double fixed_h,int events,
- double* result,double* traces,int trace,const double* local_boxes,double* boxes,double* trial_boxes,const int* port_index,double* swept_bounds){
+ double* result,double* traces,int trace,const double* local_boxes,double* boxes,double* trial_boxes,const int* port_index,double* swept_bounds,
+ int hash_size,int bitmap_words,int* hash_heads,int* hash_ends,int* hash_next,int* hash_cells,unsigned int* trial_bitmap){
  int tid=threadIdx.x;
  __shared__ double scratch[RT],clock,h,gap,minport,protection,oldtotal,newtotal;
  __shared__ double body_centers[3*RG],cluster_centers[3*RG],sphere_radius[RG],frozen_radius[RG];
@@ -213,9 +283,12 @@ extern "C" __global__ void cluster_packet(
  // Validity is kernel-local; every launch starts cold, including external pose/shape updates.
  __shared__ int current_valid[RG],trial_valid[RG];
  __shared__ int witness,full_fpt;
+ __shared__ int trial_stats[2];
  __shared__ int error,completed,attempts,accepted,buffer,reason,ncandidate,permutation[RG],interacting[RG],accept,box_skip;
  if(tid==0){error=completed=attempts=accepted=buffer=reason=0;witness=-1;clock=begin;gap=minport=protection=RINF;stamp=clock64();for(int k=0;k<4;++k)cycles[k]=0;}
  RC z={N,M,G,E,L,box,C,R,B,group,nodes,offsets,orient,starts,members,c,br,x,tc,tr,tx,bounds,tb,bp,allowed,freeports,bind,p,slots,counts,lists,refs,used,&error,request,scratch,current_valid,trial_valid,local_boxes,boxes,trial_boxes,port_index};
+ z.hash_size=hash_size;z.bitmap_words=bitmap_words;z.hash_heads=hash_heads;z.hash_ends=hash_ends;z.hash_next=hash_next;z.hash_cells=hash_cells;z.trial_bitmap=trial_bitmap;z.trial_stats=trial_stats;
+ if(tid<2)trial_stats[tid]=0;
  for(int i=tid;i<N;i+=RT)current_valid[i]=trial_valid[i]=0;
  __syncthreads();
  for(int i=tid;i<N;i+=RT)bounds[i]=radius_bound(br+9*i,body_radius[i]);__syncthreads();
@@ -392,7 +465,7 @@ extern "C" __global__ void cluster_packet(
   if(tid==0){++completed;clock+=h*1.e6;buffer+=h>1.e-5;}
   __syncthreads();
  }
- if(tid==0){result[0]=reason;result[1]=completed;result[2]=clock;result[3]=attempts;result[4]=accepted;result[5]=buffer;result[6]=gap;result[7]=minport;result[8]=protection;result[9]=error;result[10]=*used;for(int k=0;k<4;++k)result[11+k]=cycles[k];for(int k=0;k<3;++k)result[15+k]=request[k];}
+ if(tid==0){result[0]=reason;result[1]=completed;result[2]=clock;result[3]=attempts;result[4]=accepted;result[5]=buffer;result[6]=gap;result[7]=minport;result[8]=protection;result[9]=error;result[10]=*used;for(int k=0;k<4;++k)result[11+k]=cycles[k];for(int k=0;k<3;++k)result[15+k]=request[k];result[18]=trial_stats[0];result[19]=trial_stats[1];}
 }
 '''
 
@@ -406,7 +479,7 @@ class ResidentClusterMC:
     Geometry and energy kernels run on the world stream shared with Torch.
     """
     def __init__(self, world, pose_cuda, *, geometry_bounds=True, fpt_witness=True,
-                 displacement_bounds=True):
+                 displacement_bounds=True, trial_cells=None):
         self.w = world
         self.pose_cuda = pose_cuda
         if not 2<=world.n<=128:
@@ -419,9 +492,11 @@ class ResidentClusterMC:
         self.geometry_bounds = bool(geometry_bounds)
         self.fpt_witness = bool(fpt_witness)
         self.displacement_bounds = bool(displacement_bounds)
+        self.trial_cells = bool(world.model.n_node>=4096 if trial_cells is None else trial_cells)
         code=(f'#define HP {h}\n#define BP {2*h}\n#define USE_GEOMETRY_BOUNDS {int(self.geometry_bounds)}\n'
               +f'#define USE_FPT_WITNESS {int(self.fpt_witness)}\n'
               +f'#define USE_DISPLACEMENT_BOUNDS {int(self.displacement_bounds)}\n'
+              +f'#define USE_TRIAL_CELLS {int(self.trial_cells)}\n'
               +CUDA.replace('#define RG 64',f'#define RG {self.body_capacity}'))
         self.module = cp.RawModule(code=pose_cuda+code, options=('--std=c++11', '--fmad=false'))
         self.kernel = self.module.get_function('cluster_packet')
@@ -484,7 +559,14 @@ class ResidentClusterMC:
         self.local_boxes=cp.ascontiguousarray(cp.concatenate(((lo+hi)*.5,(hi-lo)*.5),axis=1))
         self.boxes,self.trial_boxes=cp.empty((n,6)),cp.empty((n,6))
         self.swept_bounds=cp.empty(n)
-        self.result = cp.empty(18)
+        self.result = cp.empty(20)
+        self.trial_hash_size=(1 << (4*m-1).bit_length()) if self.trial_cells and 1<=m<=16384 else 0
+        self.trial_bitmap_words=((m*m+255)//256+31)//32 if self.trial_hash_size else 0
+        self.trial_hash_heads=cp.empty(max(1,self.trial_hash_size),dtype=cp.int32)
+        self.trial_hash_ends=cp.empty_like(self.trial_hash_heads)
+        self.trial_hash_next=cp.empty(m if self.trial_hash_size else 1,dtype=cp.int32)
+        self.trial_hash_cells=cp.empty((m,3) if self.trial_hash_size else (1,),dtype=cp.int32)
+        self.trial_bitmap=cp.empty((self.trial_bitmap_words,256) if self.trial_hash_size else (1,),dtype=cp.uint32)
         self.request=cp.zeros(3,dtype=cp.int32)
         self.list_stride=min(m*m, max(4096,m*64))
         self.allocate(max(1,min(16,n*(n-1)//2)), preserve=False)
@@ -529,7 +611,8 @@ class ResidentClusterMC:
         if w.active:self.energies.fill(cp.nan)
         if events and w.active:raise ValueError('Event packets require the pure-MC state')
         if not events and fixed_h<=0.:raise ValueError('A fixed MC interval is required without event screening')
-        total=dict(reason=0,steps=0,time_ps=w.t_ps,attempts=0,accepted=0,buffer=0)
+        total=dict(reason=0,steps=0,time_ps=w.t_ps,attempts=0,accepted=0,buffer=0,
+                   trial_cell_rebuilds=0,trial_dense_rebuilds=0,trial_list_rebuilds=0)
         while True:
             used_steps=total['steps']
             self.kernel((1,),(256,),(
@@ -541,11 +624,15 @@ class ResidentClusterMC:
                 np.int32(m),np.int32(g),np.int32(self.capacity),np.int32(self.list_stride),np.float64(w.box),np.float64(total['time_ps']),
                 np.float64(end_ps),np.float64(output_at),np.float64(w.cfg['handoff_nm']),np.float64(fixed_h),
                 np.int32(events),self.result,traces[used_steps:] if trace else traces,np.int32(trace),
-                self.local_boxes,self.boxes,self.trial_boxes,self.port_index,self.swept_bounds))
+                self.local_boxes,self.boxes,self.trial_boxes,self.port_index,self.swept_bounds,
+                np.int32(self.trial_hash_size),np.int32(self.trial_bitmap_words),
+                self.trial_hash_heads,self.trial_hash_ends,self.trial_hash_next,self.trial_hash_cells,self.trial_bitmap))
             out=cp.asnumpy(self.result)
             total['reason']=int(out[0]);total['steps']+=int(out[1]);total['time_ps']=float(out[2])
             total['attempts']+=int(out[3]);total['accepted']+=int(out[4]);total['buffer']+=int(out[5])
             total['stage_cycles']=out[11:15].tolist()
+            total['trial_cell_rebuilds']+=int(out[18]);total['trial_dense_rebuilds']+=int(out[19])
+            total['trial_list_rebuilds']+=int(out[18]+out[19])
             total['gap']=float(out[6]);total['minimum_binding']=float(out[7]);total['protection_radius']=float(out[8])
             if total['reason']==8:
                 self.resize_lists(int(out[15]));continue
@@ -565,6 +652,8 @@ class ResidentClusterMC:
             (e.C,e.R,e.groups,e.nodes,w.xyz,w.xyz,np.int32(n),np.int32(m)))
         e.current_energy.clear()
         self.counters['packets']+=1;self.counters['sweeps']+=total['steps']
+        for key in ('trial_cell_rebuilds','trial_dense_rebuilds'):
+            self.counters[key]=self.counters.get(key,0)+total[key]
         if trace:total['trace']=traces[:total['steps']+1]
         return total
 

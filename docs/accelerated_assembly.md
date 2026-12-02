@@ -145,3 +145,28 @@ signature changes, so an older checkpoint is not silently accepted.
 Short MC benchmarks are not a 100 ms assembly runtime prediction: a single
 close pair still limits the global MC interval, and routing, active FMBD,
 docking and output must be measured in the full campaign.
+
+## Exact in-flight trial lists (0.5.3)
+
+Large bodies (4096..16384 nodes) use a device-side cell hash for an in-flight
+MC trial neighbor rebuild instead of checking every node pair twice. Cell
+hash collisions are resolved by checking full integer cell coordinates and
+the original FP64 distance test. A transposed bitmap restores the original
+256-thread strided list order, so subsequent energy summation, acceptance,
+noise consumption and physical clocks are unchanged. The bitmap costs about
+N²/8 bytes once per engine (about 6.6 MB for 7247 nodes), not per body pair.
+Small bodies and unencodable coordinates retain the dense reference builder;
+`ResidentClusterMC(..., trial_cells=False)` explicitly selects that reference.
+
+Neither builder publishes a new list count on capacity overflow. The existing
+retry grows the list and reuses the same proposal noise, without exposing an
+unfilled list tail. Counters distinguish cell/dense trial builds. Tests cover
+periodic images, cutoff ULPs, forced hash collisions, empty/dense lists,
+unencodable coordinates, capacity overflow and identical full-noise MC tapes.
+
+No single-cluster multi-GPU sharding is enabled: it was slower in the measured
+two-body workload on a P2P-unavailable four-3090 server. Future whole-simulation
+parallel scheduling must demonstrate end-to-end benefit and preserve all
+cross-component forces, the common physical clock, sequential Metropolis
+updates and joint FPT survival/first-event semantics. Independent replicas
+improve throughput, not the elapsed time of one trajectory.

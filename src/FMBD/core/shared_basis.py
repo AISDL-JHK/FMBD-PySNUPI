@@ -106,6 +106,12 @@ class SharedBasisMap:
         Tuning uses zeros, not the simulation RNG, and graph replays so Python
         dispatch cannot bias the comparison. Only modes/timing are cached.
         """
+        # Events without an explicit stream use the CURRENT device. A plan on
+        # another GPU must time its own kernels, not an idle coordinator stream.
+        with torch.cuda.device(self.basis.device):
+            self._tune_on_device()
+
+    def _tune_on_device(self):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('Warm up shared basis plans before graph capture')
         key=(self.basis.device,self.rows,self.modes,self.batch)
